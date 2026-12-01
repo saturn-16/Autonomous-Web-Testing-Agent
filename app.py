@@ -1,0 +1,574 @@
+"""Interactive Autonomous Web Testing Agent — CLI & Live Web Control Center.
+
+Usage:
+  python app.py                                # Launch Live Web UI on http://127.0.0.1:8765
+  python app.py --url https://example.com      # Cold-start: Planner sets goals & runs
+  python app.py --url https://... --goal "..." # Plain-English goal with zero config
+"""
+
+from __future__ import annotations
+
+import argparse
+import asyncio
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import json
+import os
+import sys
+import threading
+import uuid
+import webbrowser
+
+from agents import run_autonomous_qa
+
+
+_INDEX_HTML = r"""<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Autonomous Web Testing Agent</title>
+<style>
+  :root {
+    --bg: #0f1419; --panel: #171f27; --border: #27323f; --text: #e6edf3;
+    --muted: #8b949e; --accent: #3b82f6; --ok: #22c55e; --warn: #f59e0b; --bad: #ef4444;
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; font-family: system-ui, -apple-system, Segoe UI, sans-serif; background: var(--bg); color: var(--text); }
+  header { padding: 14px 22px; border-bottom: 1px solid var(--border); display: flex; justify-content: space-between; align-items: center; background: var(--panel); }
+  header h1 { margin: 0; font-size: 17px; font-weight: 650; }
+  header span { font-size: 12px; color: var(--muted); }
+  main { max-width: 1200px; margin: 0 auto; padding: 18px; display: grid; grid-template-columns: 360px 1fr; gap: 16px; }
+  @media (max-width: 900px) { main { grid-template-columns: 1fr; } }
+  .card { background: var(--panel); border: 1px solid var(--border); border-radius: 10px; padding: 16px; }
+  .card h2 { margin: 0 0 12px; font-size: 14px; text-transform: uppercase; letter-spacing: .05em; color: var(--muted); }
+  label { display: block; font-size: 12px; color: var(--muted); margin: 10px 0 4px; }
+  input, textarea, select { width: 100%; padding: 8px 10px; border-radius: 6px; border: 1px solid var(--border); background: #0b1015; color: var(--text); font: inherit; font-size: 13px; }
+  textarea { min-height: 68px; resize: vertical; }
+  .row { display: flex; gap: 10px; }
+  .row > div { flex: 1; }
+  .check { display: flex; align-items: center; gap: 8px; margin-top: 12px; font-size: 13px; color: var(--text); }
+  .check input { width: auto; }
+  button { cursor: pointer; border: 0; border-radius: 6px; padding: 9px 14px; font-weight: 600; font-size: 13px; }
+  .btn-primary { background: var(--accent); color: #fff; width: 100%; margin-top: 14px; }
+  .btn-primary:disabled { opacity: .5; cursor: not-allowed; }
+  .btn-danger { background: var(--bad); color: #fff; margin-top: 8px; width: 100%; }
+  .stages { display: grid; grid-template-columns: repeat(4, 1fr); gap: 8px; margin-bottom: 14px; }
+  .stage { padding: 8px 10px; border-radius: 8px; border: 1px solid var(--border); background: #0b1015; font-size: 12px; }
+  .stage.active { border-color: var(--accent); background: rgba(59,130,246,.12); }
+  .stage.done { border-color: var(--ok); }
+  .stage b { display: block; font-size: 12px; }
+  .stage small { color: var(--muted); font-size: 11px; }
+  .pill { display: inline-block; padding: 2px 7px; border-radius: 999px; font-size: 11px; margin: 2px; border: 1px solid var(--border); background: #0b1015; }
+  .pill.chosen { border-color: var(--ok); background: rgba(34,197,94,.16); color: #86efac; font-weight: 600; }
+  .pill.ext { border-color: var(--warn); color: #fcd34d; }
+  .pill.dest { border-color: var(--bad); color: #fca5a5; }
+  .pill.dis { opacity: .45; text-decoration: line-through; }
+  .feed { max-height: 360px; overflow-y: auto; font-size: 13px; display: flex; flex-direction: column; gap: 8px; }
+  .evt { padding: 8px 10px; border-radius: 6px; border: 1px solid var(--border); background: #0b1015; }
+  .evt .tag { font-size: 11px; font-weight: 700; text-transform: uppercase; color: var(--accent); margin-right: 6px; }
+  .evt.reflection .tag { color: var(--warn); }
+  .evt.verdict-PASS { border-color: var(--ok); }
+  .evt.verdict-FAIL { border-color: var(--bad); }
+  .evt.verdict-BLOCKED, .evt.verdict-UNVERIFIABLE { border-color: var(--warn); }
+  .confirm-box { display: none; padding: 12px; border-radius: 8px; border: 1px solid var(--bad); background: rgba(239,68,68,.12); margin-bottom: 12px; }
+  .confirm-box .actions { display: flex; gap: 8px; margin-top: 8px; }
+  .btn-ok { background: var(--ok); color: #08120c; }
+  .btn-no { background: #303a46; color: var(--text); }
+</style>
+</head>
+<body>
+<header>
+  <h1>Autonomous Web Testing Agent</h1>
+  <span>4-Agent Pipeline: Planner &rarr; Navigator &rarr; Auditor &rarr; Reporter</span>
+</header>
+<main>
+  <section class="card">
+    <h2>Launch Run</h2>
+    <label for="url">Target URL</label>
+    <input id="url" placeholder="https://www.saucedemo.com/" value="https://www.saucedemo.com/">
+    <label for="goal">Plain-English Goal (optional — leave blank for self-set goals)</label>
+    <textarea id="goal" placeholder="e.g. Log in, add an item to cart, and verify it appears in the cart. Leave empty to let Planner explore and propose goals."></textarea>
+    <div class="row">
+      <div>
+        <label for="username">Username (optional)</label>
+        <input id="username" placeholder="standard_user">
+      </div>
+      <div>
+        <label for="password">Password (optional)</label>
+        <input id="password" type="password" placeholder="optional">
+      </div>
+    </div>
+    <div class="row">
+      <div>
+        <label for="safety">Safety Mode</label>
+        <select id="safety">
+          <option value="interactive" selected>Interactive (ask on destructive)</option>
+          <option value="auto">Auto Testing (allow benign forms)</option>
+          <option value="confirm">Strict Confirm (ask on all submits)</option>
+          <option value="readonly">Read-Only Navigation</option>
+        </select>
+      </div>
+      <div>
+        <label for="steps">Max Steps</label>
+        <input id="steps" type="number" value="15" min="1" max="50">
+      </div>
+    </div>
+    <div class="row">
+      <div>
+        <label for="provider">LLM Provider</label>
+        <select id="provider">
+          <option value="auto" selected>Auto (Ollama first)</option>
+          <option value="ollama">Ollama (local)</option>
+          <option value="openai">OpenAI</option>
+          <option value="anthropic">Anthropic</option>
+          <option value="gemini">Gemini</option>
+          <option value="groq">Groq</option>
+        </select>
+      </div>
+      <div>
+        <label for="model">Model (optional)</label>
+        <input id="model" placeholder="default">
+      </div>
+    </div>
+    <label class="check"><input id="headed" type="checkbox" checked> Show live Chromium browser window</label>
+    <button id="startBtn" class="btn-primary" onclick="startRun()">Start Autonomous Test</button>
+    <button id="stopBtn" class="btn-danger" style="display:none" onclick="stopRun()">Stop Run</button>
+  </section>
+
+  <section style="display:flex; flex-direction:column; gap:14px;">
+    <div class="card">
+      <div class="stages">
+        <div class="stage" id="st-planner"><b>01 Planner</b><small>Goals &amp; Memory</small></div>
+        <div class="stage" id="st-navigator"><b>02 Navigator</b><small>Analyze &amp; Act</small></div>
+        <div class="stage" id="st-auditor"><b>03 Auditor</b><small>Verify Truth</small></div>
+        <div class="stage" id="st-reporter"><b>04 Reporter</b><small>Learn &amp; Summarize</small></div>
+      </div>
+
+      <div id="confirmBox" class="confirm-box">
+        <div><b>Safety Confirmation Required:</b> <span id="confirmText"></span></div>
+        <div class="actions">
+          <button class="btn-ok" onclick="sendConfirm(true)">Approve Once</button>
+          <button class="btn-no" onclick="sendConfirm(false)">Deny &amp; Stop</button>
+        </div>
+      </div>
+
+      <h2 id="buttonsHeader">Clickable Controls Analyzed On Current Page</h2>
+      <div id="buttons" style="min-height:44px; color:var(--muted); font-size:13px;">Start a run to see every clickable button/control analyzed live.</div>
+    </div>
+
+    <div class="card">
+      <h2>Live Agent Reasoning &amp; Verification</h2>
+      <div id="feed" class="feed"></div>
+    </div>
+  </section>
+</main>
+<script>
+let currentRunId = null;
+let lastIndex = 0;
+let pollTimer = null;
+
+function esc(s) {
+  return String(s || '').replace(/[&<>"]/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
+}
+
+function setStage(active) {
+  const order = ['planner', 'navigator', 'auditor', 'reporter'];
+  const idx = order.indexOf(active);
+  order.forEach((name, i) => {
+    const el = document.getElementById('st-' + name);
+    el.classList.remove('active', 'done');
+    if (i < idx) el.classList.add('done');
+    else if (i === idx) el.classList.add('active');
+  });
+}
+
+function renderButtons(elements, chosen) {
+  const box = document.getElementById('buttons');
+  if (!elements || !elements.length) {
+    box.innerHTML = '<span style="color:var(--muted)">No controls extracted yet.</span>';
+    return;
+  }
+  box.innerHTML = elements.map(el => {
+    const cls = ['pill'];
+    if (el.label === chosen) cls.push('chosen');
+    if (el.external) cls.push('ext');
+    if (el.destructive_hint) cls.push('dest');
+    if (el.disabled) cls.push('dis');
+    const tag = el.external ? ' [external]' : (el.destructive_hint ? ' [destructive]' : '');
+    return `<span class="${cls.join(' ')}" title="${esc(el.role)}">${esc(el.label)}${tag}</span>`;
+  }).join('');
+}
+
+function appendFeed(html, cls='') {
+  const feed = document.getElementById('feed');
+  const div = document.createElement('div');
+  div.className = 'evt ' + cls;
+  div.innerHTML = html;
+  feed.appendChild(div);
+  feed.scrollTop = feed.scrollHeight;
+}
+
+let lastElements = [];
+
+async function startRun() {
+  document.getElementById('feed').innerHTML = '';
+  document.getElementById('buttons').innerHTML = 'Exploring...';
+  lastIndex = 0;
+  lastElements = [];
+  const body = {
+    url: document.getElementById('url').value.trim(),
+    goal: document.getElementById('goal').value.trim(),
+    username: document.getElementById('username').value.trim(),
+    password: document.getElementById('password').value,
+    safety_mode: document.getElementById('safety').value,
+    max_steps: Number(document.getElementById('steps').value || 15),
+    headless: !document.getElementById('headed').checked,
+    provider: document.getElementById('provider').value,
+    model: document.getElementById('model').value.trim(),
+  };
+  document.getElementById('startBtn').disabled = true;
+  document.getElementById('stopBtn').style.display = 'block';
+  const res = await fetch('/api/start', {
+    method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify(body)
+  });
+  const data = await res.json();
+  currentRunId = data.run_id;
+  if (pollTimer) clearInterval(pollTimer);
+  pollTimer = setInterval(pollStatus, 600);
+}
+
+async function stopRun() {
+  if (!currentRunId) return;
+  await fetch('/api/stop', {
+    method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify({run_id: currentRunId})
+  });
+}
+
+async function sendConfirm(approved) {
+  if (!currentRunId) return;
+  document.getElementById('confirmBox').style.display = 'none';
+  await fetch('/api/confirm', {
+    method: 'POST', headers: {'Content-Type': 'application/json'},
+    body: JSON.stringify({run_id: currentRunId, approved})
+  });
+}
+
+async function pollStatus() {
+  if (!currentRunId) return;
+  const res = await fetch(`/api/status?run_id=${encodeURIComponent(currentRunId)}&since=${lastIndex}`);
+  const data = await res.json();
+  lastIndex = data.next_index || lastIndex;
+  for (const evt of (data.events || [])) {
+    if (evt.type === 'stage') {
+      setStage(evt.agent);
+      appendFeed(`<span class="tag">${esc(evt.agent)}</span>${esc(evt.message)}`);
+    } else if (evt.type === 'plan_ready') {
+      const p = evt.plan || {};
+      appendFeed(`<span class="tag">planner</span><b>Goal:</b> ${esc(p.goal)}<br><b>Subgoals:</b> ${esc((p.subgoals||[]).join(' -> '))}<br><small>Loaded ${evt.memory_records || 0} past site memory record(s). ${esc(p.rationale)}</small>`);
+    } else if (evt.type === 'elements_analyzed') {
+      lastElements = evt.elements || [];
+      document.getElementById('buttonsHeader').textContent =
+        `Step ${evt.step}: ${evt.count} Clickable Controls Analyzed (${evt.url})`;
+      renderButtons(lastElements, null);
+    } else if (evt.type === 'ai_decision') {
+      renderButtons(lastElements, evt.chosen);
+      const inp = evt.input_supplied ? ` | input=${esc(evt.input_supplied)}` : '';
+      appendFeed(`<span class="tag">navigator</span><b>Smart Choice:</b> ${esc(evt.chosen)}${inp}<br><small>Why: ${esc(evt.reasoning)}</small>`);
+    } else if (evt.type === 'reflection') {
+      appendFeed(`<span class="tag">reflect</span>${esc(evt.note)}`, 'reflection');
+    } else if (evt.type === 'audit_complete') {
+      const a = evt.audit || {};
+      appendFeed(`<span class="tag">auditor</span><b>Verdict: ${esc(a.verdict)}</b> (confidence ${a.confidence})<br>${esc(a.explanation)}<br><small>Evidence: ${esc((a.evidence||[]).join('; '))}</small>`, 'verdict-' + a.verdict);
+    } else if (evt.type === 'run_complete') {
+      setStage('reporter');
+      const order = ['planner', 'navigator', 'auditor', 'reporter'];
+      order.forEach(n => { const el = document.getElementById('st-' + n); el.classList.remove('active'); el.classList.add('done'); });
+    } else if (evt.type === 'error') {
+      appendFeed(`<span class="tag" style="color:var(--bad)">error</span>${esc(evt.message)}`, 'verdict-FAIL');
+    }
+  }
+  if (data.pending_confirm) {
+    document.getElementById('confirmText').textContent =
+      `${data.pending_confirm.operation} on "${data.pending_confirm.action}" (${data.pending_confirm.reasoning})`;
+    document.getElementById('confirmBox').style.display = 'block';
+  }
+  if (data.done) {
+    clearInterval(pollTimer);
+    document.getElementById('startBtn').disabled = false;
+    document.getElementById('stopBtn').style.display = 'none';
+  }
+}
+</script>
+</body>
+</html>
+"""
+
+
+class _RunStore:
+    def __init__(self):
+        self._lock = threading.Lock()
+        self.runs = {}
+
+    def create(self, params):
+        run_id = uuid.uuid4().hex[:12]
+        state = {
+            "id": run_id,
+            "events": [],
+            "done": False,
+            "cancelled": False,
+            "pending_confirm": None,
+            "confirm_event": None,
+            "confirm_answer": False,
+            "summary": None,
+        }
+        with self._lock:
+            self.runs[run_id] = state
+        thread = threading.Thread(
+            target=self._worker, args=(run_id, params), daemon=True
+        )
+        thread.start()
+        return run_id
+
+    def _emit(self, run_id, evt):
+        with self._lock:
+            st = self.runs.get(run_id)
+            if st is not None:
+                st["events"].append(evt)
+
+    def _worker(self, run_id, params):
+        loop = asyncio.new_event_loop()
+        asyncio.set_event_loop(loop)
+
+        async def _confirm_cb(info):
+            ev = threading.Event()
+            with self._lock:
+                st = self.runs[run_id]
+                st["pending_confirm"] = info
+                st["confirm_event"] = ev
+                st["confirm_answer"] = False
+            while not ev.is_set():
+                await asyncio.sleep(0.15)
+                if self.runs[run_id]["cancelled"]:
+                    return False
+            with self._lock:
+                st = self.runs[run_id]
+                ans = bool(st["confirm_answer"])
+                st["pending_confirm"] = None
+                st["confirm_event"] = None
+                return ans
+
+        llm_cfg = {}
+        if params.get("provider") and params["provider"] != "auto":
+            llm_cfg["provider"] = params["provider"]
+        if params.get("model"):
+            llm_cfg["model"] = params["model"]
+
+        creds = {}
+        if params.get("username") and params.get("password"):
+            creds = {"username": params["username"], "password": params["password"]}
+
+        try:
+            summary = loop.run_until_complete(
+                run_autonomous_qa(
+                    url=params["url"],
+                    goal=params.get("goal", ""),
+                    max_steps=int(params.get("max_steps") or 15),
+                    headless=bool(params.get("headless", False)),
+                    safety_mode=params.get("safety_mode") or "interactive",
+                    credentials=creds or None,
+                    llm_config=llm_cfg or None,
+                    on_event=lambda e: self._emit(run_id, e),
+                    on_confirm=_confirm_cb,
+                    cancel_check=lambda: self.runs[run_id]["cancelled"],
+                )
+            )
+            with self._lock:
+                self.runs[run_id]["summary"] = summary
+        except Exception as exc:
+            self._emit(run_id, {"type": "error", "message": f"{type(exc).__name__}: {exc}"})
+        finally:
+            with self._lock:
+                self.runs[run_id]["done"] = True
+            loop.close()
+
+    def status(self, run_id, since=0):
+        with self._lock:
+            st = self.runs.get(run_id)
+            if not st:
+                return None
+            events = st["events"][since:]
+            return {
+                "events": events,
+                "next_index": since + len(events),
+                "done": st["done"],
+                "pending_confirm": st["pending_confirm"],
+                "summary": st["summary"],
+            }
+
+    def answer_confirm(self, run_id, approved):
+        with self._lock:
+            st = self.runs.get(run_id)
+            if not st or not st["confirm_event"]:
+                return False
+            st["confirm_answer"] = bool(approved)
+            st["confirm_event"].set()
+            return True
+
+    def stop(self, run_id):
+        with self._lock:
+            st = self.runs.get(run_id)
+            if st:
+                st["cancelled"] = True
+                if st["confirm_event"]:
+                    st["confirm_answer"] = False
+                    st["confirm_event"].set()
+
+
+def make_ui_server(host="127.0.0.1", port=8765, store=None):
+    store = store or _RunStore()
+
+    class _Handler(BaseHTTPRequestHandler):
+        def log_message(self, *args):
+            pass
+
+        def _send(self, body, status=200, content_type="application/json"):
+            raw = body.encode("utf-8") if isinstance(body, str) else body
+            self.send_response(status)
+            self.send_header("Content-Type", content_type)
+            self.send_header("Content-Length", str(len(raw)))
+            self.end_headers()
+            self.wfile.write(raw)
+
+        def do_GET(self):
+            from urllib.parse import parse_qs, urlparse
+            parsed = urlparse(self.path)
+            if parsed.path in ("/", "/index.html"):
+                self._send(_INDEX_HTML, content_type="text/html; charset=utf-8")
+                return
+            if parsed.path == "/api/status":
+                qs = parse_qs(parsed.query)
+                run_id = (qs.get("run_id") or [""])[0]
+                since = int((qs.get("since") or ["0"])[0] or 0)
+                st = store.status(run_id, since=since)
+                if st is None:
+                    self._send(json.dumps({"error": "unknown run_id"}), status=404)
+                else:
+                    self._send(json.dumps(st, default=str))
+                return
+            self._send(json.dumps({"error": "not found"}), status=404)
+
+        def do_POST(self):
+            length = int(self.headers.get("Content-Length") or 0)
+            body = json.loads(self.rfile.read(length).decode("utf-8")) if length else {}
+            if self.path == "/api/start":
+                if not (body.get("url") or "").strip():
+                    self._send(json.dumps({"error": "url is required"}), status=400)
+                    return
+                run_id = store.create(body)
+                self._send(json.dumps({"run_id": run_id}))
+                return
+            if self.path == "/api/confirm":
+                ok = store.answer_confirm(body.get("run_id", ""), body.get("approved", False))
+                self._send(json.dumps({"ok": ok}))
+                return
+            if self.path == "/api/stop":
+                store.stop(body.get("run_id", ""))
+                self._send(json.dumps({"ok": True}))
+                return
+            self._send(json.dumps({"error": "not found"}), status=404)
+
+    return ThreadingHTTPServer((host, port), _Handler)
+
+
+def _cli_print_event(evt):
+    t = evt.get("type")
+    if t == "stage":
+        print(f"\n[{evt.get('agent', '').upper()}] {evt.get('message')}", flush=True)
+    elif t == "plan_ready":
+        p = evt.get("plan") or {}
+        print(f"[PLANNER] Goal     : {p.get('goal')}", flush=True)
+        print(f"[PLANNER] Subgoals : {p.get('subgoals')}", flush=True)
+        print(f"[PLANNER] Rationale: {p.get('rationale')} (memory={evt.get('memory_records', 0)})", flush=True)
+    elif t == "elements_analyzed":
+        labels = [e["label"] for e in (evt.get("elements") or [])]
+        print(f"[NAVIGATOR] Step {evt.get('step')} analyzed {len(labels)} clickable controls: {labels}", flush=True)
+    elif t == "ai_decision":
+        inp = f" input={evt['input_supplied']!r}" if evt.get("input_supplied") else ""
+        print(f"[NAVIGATOR] Smart choice -> {evt.get('chosen')!r}{inp} | {evt.get('reasoning')}", flush=True)
+    elif t == "reflection":
+        print(f"[REFLECT] {evt.get('note')}", flush=True)
+    elif t == "audit_complete":
+        a = evt.get("audit") or {}
+        print(f"\n[AUDITOR] Verdict={a.get('verdict')} (confidence={a.get('confidence')})", flush=True)
+        print(f"[AUDITOR] {a.get('explanation')}", flush=True)
+        if a.get("evidence"):
+            print(f"[AUDITOR] Evidence: {a['evidence']}", flush=True)
+        if a.get("issues_found"):
+            print(f"[AUDITOR] Issues  : {a['issues_found']}", flush=True)
+
+
+async def _cli_confirm(info):
+    if not sys.stdin.isatty():
+        print(f"[SAFETY] Confirmation required for {info['operation']} on {info['action']!r} (non-interactive; stopping).", flush=True)
+        return False
+    ans = input(f"\n[SAFETY] Allow {info['operation']} on {info['action']!r} ({info['url']})? [y/N]: ")
+    return ans.strip().lower() in ("y", "yes")
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--url", default=None, help="Target URL for CLI run")
+    parser.add_argument("--goal", default="", help="Optional plain-English goal (Planner proposes if omitted)")
+    parser.add_argument("--max-steps", type=int, default=15)
+    parser.add_argument("--headless", action="store_true")
+    parser.add_argument("--safety", default="interactive",
+                        choices=("interactive", "auto", "confirm", "readonly"))
+    parser.add_argument("--provider", default=None)
+    parser.add_argument("--model", default=None)
+    parser.add_argument("--username", default=None)
+    parser.add_argument("--password", default=None)
+    parser.add_argument("--ui", action="store_true", help="Force Live Web UI")
+    parser.add_argument("--port", type=int, default=8765)
+    args = parser.parse_args(argv)
+
+    if args.url and not args.ui:
+        llm_cfg = {}
+        if args.provider:
+            llm_cfg["provider"] = args.provider
+        if args.model:
+            llm_cfg["model"] = args.model
+        creds = {"username": args.username, "password": args.password} if (args.username and args.password) else None
+        summary = asyncio.run(
+            run_autonomous_qa(
+                url=args.url,
+                goal=args.goal,
+                max_steps=args.max_steps,
+                headless=args.headless,
+                safety_mode=args.safety,
+                credentials=creds,
+                llm_config=llm_cfg or None,
+                on_event=_cli_print_event,
+                on_confirm=_cli_confirm,
+            )
+        )
+        print(f"\n[RESULT] {summary['verdict']} | actions={summary['actions_executed']} | final_url={summary['final_url']}")
+        return 0 if summary["verdict"] in ("PASS", "BLOCKED") else 1
+
+    srv = make_ui_server(port=args.port)
+    url = f"http://127.0.0.1:{srv.server_address[1]}/"
+    print(f"[UI] Autonomous Web Testing Agent running at {url}", flush=True)
+    try:
+        webbrowser.open(url)
+    except Exception:
+        pass
+    try:
+        srv.serve_forever()
+    except KeyboardInterrupt:
+        print("\n[UI] Stopped.")
+    finally:
+        srv.server_close()
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

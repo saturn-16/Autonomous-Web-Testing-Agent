@@ -317,6 +317,23 @@ sudo playwright install-deps chromium
 
 ---
 
+## Four-Agent Live Mode (No Config Required)
+
+Run the full **Planner -> Navigator -> Auditor -> Reporter** pipeline against any URL without writing a config file or test script:
+
+```powershell
+# Launch the Live Web Control Center UI (opens http://127.0.0.1:8765/)
+.\venv311\Scripts\python.exe app.py
+
+# Or run from CLI with just a URL (Planner explores and proposes its own goal)
+.\venv311\Scripts\python.exe app.py --url "https://www.saucedemo.com/"
+
+# Or supply a plain-English goal
+.\venv311\Scripts\python.exe app.py --url "https://www.saucedemo.com/" --goal "Log in and open the cart"
+```
+
+---
+
 ## Core Contracts
 
 These are the invariants the agent is built to keep. They are enforced in code

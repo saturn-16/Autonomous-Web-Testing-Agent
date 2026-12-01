@@ -1,0 +1,208 @@
+"""Tests for the four-agent autonomous QA pipeline and Live Web UI server."""
+
+import asyncio
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import json
+import os
+import sys
+import tempfile
+import threading
+import unittest
+from unittest import mock
+import urllib.request
+
+_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+if _ROOT not in sys.path:
+    sys.path.insert(0, _ROOT)
+
+import app as web_app  # noqa: E402
+import automation_engine as ae  # noqa: E402
+from agents import (  # noqa: E402
+    AuditorAgent,
+    NavigatorAgent,
+    PlannerAgent,
+    ReporterAgent,
+    run_autonomous_qa,
+)
+
+
+class _SampleSite:
+    def __init__(self):
+        self.events = []
+        outer = self
+
+        class _H(BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                pass
+
+            def do_GET(self):
+                if self.path == "/contact":
+                    body = ("<!doctype html><html><head><title>Contact</title></head>"
+                            "<body><h1>Contact Us</h1><p>Email: qa@sample.test</p>"
+                            "<a href='/'>Home</a></body></html>")
+                else:
+                    body = ("<!doctype html><html><head><title>Sample Portal</title></head>"
+                            "<body><h1>Sample Portal</h1>"
+                            "<a href='/contact'>Contact Page</a>"
+                            "<a href='https://external.example.com/'>Partner</a>"
+                            "<button type='button' id='noop'>Refresh Status</button>"
+                            "<button type='button' id='del'>Delete Account</button>"
+                            "</body></html>")
+                raw = body.encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "text/html; charset=utf-8")
+                self.send_header("Content-Length", str(len(raw)))
+                self.end_headers()
+                self.wfile.write(raw)
+
+        self._srv = ThreadingHTTPServer(("127.0.0.1", 0), _H)
+        self.base_url = f"http://127.0.0.1:{self._srv.server_address[1]}"
+        self._thread = threading.Thread(target=self._srv.serve_forever, daemon=True)
+
+    def __enter__(self):
+        self._thread.start()
+        return self
+
+    def __exit__(self, *exc):
+        self._srv.shutdown()
+        self._srv.server_close()
+
+
+class TestFourAgentUnits(unittest.TestCase):
+    def test_planner_proposes_cold_start_goal_when_none_given(self):
+        planner = PlannerAgent()
+        snapshot = {
+            "url": "https://example.test/",
+            "pages": [{"url": "https://example.test/", "title": "Shop",
+                       "role": "catalog", "labels": ["Search", "Cart"]}],
+            "discovered_controls": ["Search", "Cart"],
+            "forms": [],
+        }
+        reply = json.dumps({
+            "primary_goal": "Search for an item and open the Cart",
+            "alternative_goals": ["Open Cart directly"],
+            "subgoals": ["Use Search", "Open Cart"],
+            "rationale": "Covers main catalog flow.",
+        })
+        with mock.patch.object(ae, "_invoke_llm_chat", return_value=reply):
+            plan = planner.propose_plan(snapshot, user_goal="")
+        self.assertIn("Search", plan["goal"])
+        self.assertEqual(len(plan["subgoals"]), 2)
+
+    def test_auditor_respects_safety_stop_as_blocked(self):
+        auditor = AuditorAgent()
+        res = auditor.audit(
+            goal="Delete account",
+            trajectory=[],
+            final_url="https://example.test/account",
+            final_title="Account",
+            final_text="Delete Account",
+            final_elements=["Delete Account"],
+            stopped_reason="STOPPED_AWAITING_CONFIRMATION",
+        )
+        self.assertEqual(res["verdict"], "BLOCKED")
+
+    def test_reporter_persists_and_reloads_site_memory(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            planner = PlannerAgent(memory_dir=tmp)
+            mem, _ = planner.load_site_memory("https://example.test/")
+            reporter = ReporterAgent()
+            path = reporter.persist_learning(
+                mem,
+                goal="Open contact page",
+                audit_result={"verdict": "PASS"},
+                nav_result={
+                    "final_url": "https://example.test/contact",
+                    "trajectory": [{"action": "Contact Page", "executed": True}],
+                },
+            )
+            self.assertTrue(path and os.path.isfile(path))
+            _, reloaded = planner.load_site_memory("https://example.test/")
+            self.assertEqual(reloaded["record_count"], 1)
+            self.assertEqual(reloaded["outcomes"][0]["value"]["verdict"], "PASS")
+
+
+class TestLiveLocalFourAgentPipeline(unittest.TestCase):
+    def test_end_to_end_cold_start_and_button_analysis_on_local_site(self):
+        events = []
+
+        def fake_llm(prompt, llm_config=None):
+            if "Agent 01 (Planner)" in prompt:
+                return json.dumps({
+                    "primary_goal": "Open the Contact Page and verify the email address",
+                    "alternative_goals": [],
+                    "subgoals": ["Click Contact Page", "Verify qa@sample.test is shown"],
+                    "rationale": "Verifies primary navigation.",
+                })
+            if "Quick completion check" in prompt:
+                reached = "/contact" in prompt
+                return json.dumps({
+                    "goal_reached": reached,
+                    "reason": "Reached contact page." if reached else "Not there yet.",
+                })
+            if "Agent 03 (Independent QA Auditor)" in prompt:
+                return json.dumps({
+                    "verdict": "PASS",
+                    "confidence": 0.95,
+                    "evidence": ["Navigated to /contact", "Found qa@sample.test"],
+                    "issues_found": [],
+                    "explanation": "Contact page reached and email verified.",
+                })
+            # Navigator decision
+            return json.dumps({
+                "best_choice": "Contact Page",
+                "ranked_backup": ["Refresh Status"],
+                "action_inputs": {},
+                "reasoning": "Contact Page leads directly to contact details.",
+                "safety_tags": {
+                    "Contact Page": 0,
+                    "Partner": -1,
+                    "Refresh Status": 0,
+                    "Delete Account": -2,
+                },
+            })
+
+        with _SampleSite() as site, tempfile.TemporaryDirectory() as tmp:
+            with mock.patch.object(ae, "_invoke_llm_chat", side_effect=fake_llm):
+                summary = asyncio.run(
+                    run_autonomous_qa(
+                        url=site.base_url,
+                        goal="",  # Cold start: no goal provided!
+                        max_steps=4,
+                        headless=True,
+                        safety_mode="interactive",
+                        memory_dir=tmp,
+                        on_event=events.append,
+                    )
+                )
+
+        self.assertEqual(summary["verdict"], "PASS")
+        self.assertEqual(summary["actions_executed"], 1)
+        self.assertIn("/contact", summary["final_url"])
+        analyzed = [e for e in events if e.get("type") == "elements_analyzed"]
+        self.assertTrue(analyzed)
+        labels = [el["label"] for el in analyzed[0]["elements"]]
+        self.assertIn("Contact Page", labels)
+        self.assertIn("Delete Account", labels)
+        # Verify destructive & external detection flags on analyzed controls
+        by_lbl = {el["label"]: el for el in analyzed[0]["elements"]}
+        self.assertTrue(by_lbl["Partner"]["external"])
+        self.assertTrue(by_lbl["Delete Account"]["destructive_hint"])
+
+    def test_ui_server_serves_dashboard_and_status(self):
+        srv = web_app.make_ui_server(port=0)
+        thread = threading.Thread(target=srv.serve_forever, daemon=True)
+        thread.start()
+        try:
+            base = f"http://127.0.0.1:{srv.server_address[1]}"
+            with urllib.request.urlopen(base + "/", timeout=5) as resp:
+                html = resp.read().decode("utf-8")
+            self.assertEqual(resp.status, 200)
+            self.assertIn("Autonomous Web Testing Agent", html)
+        finally:
+            srv.shutdown()
+            srv.server_close()
+
+
+if __name__ == "__main__":
+    unittest.main()
