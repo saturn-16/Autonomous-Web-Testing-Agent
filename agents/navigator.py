@@ -698,6 +698,12 @@ class NavigatorAgent:
                             if b in safe_options and b not in ai_ranked:
                                 ai_ranked.append(b)
 
+                    has_unfilled_checkout_inputs = on_checkout_page and any(
+                        ae.operation_for_record(obs.record_for(o)) in ae._INPUT_OPERATIONS
+                        and o not in filled_controls
+                        for o in safe_options
+                    )
+
                     def _score(opt):
                         # Preserve LLM rank for explicit AI choices (1..k); use flat baseline
                         # for unranked DOM controls so unrelated index-0 items (e.g. Open Menu)
@@ -753,13 +759,12 @@ class NavigatorAgent:
                             ):
                                 base += 80
                             elif (
-                                low_opt in ("continue", "finish", "place order", "complete")
-                                or (
-                                    ae.operation_for_record(obs.record_for(opt)) in ae._INPUT_OPERATIONS
-                                    and opt not in filled_controls
-                                )
+                                ae.operation_for_record(obs.record_for(opt)) in ae._INPUT_OPERATIONS
+                                and opt not in filled_controls
                             ):
-                                base -= 6.0
+                                base -= 8.0
+                            elif low_opt in ("continue", "finish", "place order", "complete"):
+                                base += (20 if has_unfilled_checkout_inputs else -8.0)
                         elif item_added_to_cart and not wants_multiple_items:
                             if "continue shopping" in low_opt or low_opt.startswith("back to"):
                                 base += 40
