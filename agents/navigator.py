@@ -288,6 +288,11 @@ class NavigatorAgent:
         filled_controls = set()
         last_outgoing_filled_count = {}
         ambiguous_labels = set()
+        item_added_to_cart = False
+        wants_multiple_items = bool(re.search(
+            r"\b(two|three|four|five|multiple|all|several|\d+)\s+(items?|products?|shirts?|bags?)\b",
+            str(goal or "").lower(),
+        ))
         reflections = []
         recent_actions = []
         prev_obs = None
@@ -567,6 +572,32 @@ class NavigatorAgent:
                                   "step": step, "message": f"Goal reached: {done_reason}"})
                             break
 
+                    # Detect whether an item has already been added to cart on this run
+                    if not item_added_to_cart and any(
+                        re.search(r"\bcart,\s*[1-9]\d*\s*item", str(o or "").lower())
+                        for o in safe_options
+                    ):
+                        item_added_to_cart = True
+
+                    _stop_words = {
+                        "and", "the", "for", "with", "into", "from", "this", "that",
+                        "open", "click", "page", "item", "add", "verify", "then",
+                    }
+                    _workflow_words = {"cart", "bag", "shopping", "checkout", "place", "order"}
+                    goal_tokens = {
+                        tok for tok in re.findall(r"[a-z0-9]{3,}", (goal or "").lower())
+                        if tok not in _stop_words
+                    }
+                    item_tokens = goal_tokens - _workflow_words
+                    has_named_item_match = any(
+                        (
+                            obs.status_of(o) not in (ae.OBS_AMBIGUOUS, ae.OBS_HIDDEN, ae.OBS_OBSCURED)
+                            and o not in ambiguous_labels
+                            and bool(item_tokens & set(re.findall(r"[a-z0-9]{3,}", o.lower())))
+                        )
+                        for o in safe_options
+                    )
+
                     # Build prompt context including reflections and memory hints
                     goal_with_context = goal
                     exec_steps = [t for t in trajectory if t.get("executed")]
@@ -576,6 +607,14 @@ class NavigatorAgent:
                         )
                         goal_with_context += (
                             f"\nCOMPLETED ACTIONS SO FAR (do NOT repeat completed steps; advance to the NEXT subgoal): {done_str}"
+                        )
+                    if item_added_to_cart and not wants_multiple_items:
+                        goal_with_context += (
+                            "\nCART STATUS: Target item has ALREADY been added to the cart. Do NOT click any more 'Add to cart' buttons; next open the Shopping Cart and proceed to Checkout."
+                        )
+                    elif has_named_item_match:
+                        goal_with_context += (
+                            "\nCATALOG RULE: Do NOT click unlabeled numbered buttons like 'Add to cart #2' or 'Add to cart #3'. First open the product link whose label explicitly names the requested item (e.g. 'View details for ...')."
                         )
                     if filled_controls:
                         goal_with_context += (
@@ -647,15 +686,6 @@ class NavigatorAgent:
                             if b in safe_options and b not in ai_ranked:
                                 ai_ranked.append(b)
 
-                    _stop_words = {
-                        "and", "the", "for", "with", "into", "from", "this", "that",
-                        "open", "click", "page", "item", "add", "verify", "then",
-                    }
-                    goal_tokens = {
-                        tok for tok in re.findall(r"[a-z0-9]{3,}", (goal or "").lower())
-                        if tok not in _stop_words
-                    }
-
                     def _score(opt):
                         # Preserve LLM rank for explicit AI choices (1..k); use flat baseline
                         # for unranked DOM controls so unrelated index-0 items (e.g. Open Menu)
@@ -666,10 +696,28 @@ class NavigatorAgent:
                             base = 20.0
                             if opt.endswith("#2") or " #" in opt:
                                 base += 0.25
-                        opt_tokens = set(re.findall(r"[a-z0-9]{3,}", opt.lower()))
+                        low_opt = opt.lower()
+                        opt_tokens = set(re.findall(r"[a-z0-9]{3,}", low_opt))
                         overlap = len(goal_tokens & opt_tokens)
                         if overlap and opt not in ai_ranked:
                             base -= min(12.0, overlap * 3.5)
+
+                        # Avoid clicking unlabeled numbered catalog buttons (e.g. "Add to cart #2")
+                        # when a control explicitly naming the goal's target item exists on the page.
+                        if (
+                            has_named_item_match
+                            and not (item_tokens & opt_tokens)
+                            and re.match(r"^(add to cart|add to bag|add|select|buy|choose)\s+#\d+$", low_opt)
+                        ):
+                            base += 35
+
+                        # Do not keep adding extra unrelated items once cart already has the item.
+                        if (
+                            item_added_to_cart
+                            and not wants_multiple_items
+                            and re.match(r"^(add to cart|add to bag|add to basket)\b", low_opt)
+                        ):
+                            base += 120
 
                         rec = obs.record_for(opt)
                         m_tag = mech_tags.get(opt, 0)
@@ -678,7 +726,12 @@ class NavigatorAgent:
                             base += 400
                         elif _is_destructive_control(opt, rec, a_tag):
                             # Avoid unprompted destructive/logout actions unless explicitly named in goal
-                            if not (opt_tokens & goal_tokens):
+                            dest_allowed = any(
+                                k in (goal or "").lower()
+                                for k in ("checkout", "place order", "complete", "delete", "logout", "sign out")
+                                if k in low_opt
+                            )
+                            if not dest_allowed:
                                 base += 400
                             elif a_tag == ae.SAFETY_DESTRUCTIVE and base > 1:
                                 base += ae.COST_FOR_SAFETY_DESTRUCTIVE
@@ -711,6 +764,7 @@ class NavigatorAgent:
                         break
 
                     chosen = min(candidates, key=_score)
+                    sorted_top = sorted(candidates, key=_score)[:5]
                     overridden_ambiguous = bool(
                         raw_best
                         and raw_best != chosen
@@ -719,11 +773,21 @@ class NavigatorAgent:
                             or obs.status_of(raw_best) in (ae.OBS_AMBIGUOUS, ae.OBS_HIDDEN, ae.OBS_OBSCURED)
                         )
                     )
-                    used_fallback = (not bool(decision and decision.get("reasoning"))) or overridden_ambiguous
+                    overridden_generic = bool(raw_best and raw_best != chosen and not overridden_ambiguous)
+                    used_fallback = (
+                        not bool(decision and decision.get("reasoning"))
+                        or overridden_ambiguous
+                        or overridden_generic
+                    )
                     if overridden_ambiguous:
                         reasoning = (
                             f"Skipped ambiguous duplicate '{raw_best}'; selected best goal-aligned "
                             f"unambiguous control '{chosen}' instead."
+                        )
+                    elif overridden_generic:
+                        reasoning = (
+                            f"Avoided generic/repeated '{raw_best}'; selected '{chosen}' to match "
+                            "the specific goal target without adding unrelated items."
                         )
                     else:
                         reasoning = (
@@ -738,7 +802,7 @@ class NavigatorAgent:
                         "chosen": chosen,
                         "reasoning": reasoning,
                         "used_fallback": used_fallback,
-                        "ranked_top": candidates[:5],
+                        "ranked_top": sorted_top,
                         "input_supplied": (
                             "[redacted]" if (obs.record_for(chosen) or {}).get("sensitive")
                             else ai_inputs.get(chosen, "")
@@ -897,6 +961,8 @@ class NavigatorAgent:
                             )
                         else:
                             last_outgoing_filled_count[node_hash] = len(filled_controls)
+                            if re.match(r"^(add to cart|add to bag|add to basket)\b", chosen.lower()):
+                                item_added_to_cart = True
                             edge_weights[(node_hash, chosen)] = (
                                 edge_weights.get((node_hash, chosen), 1) + 5
                             )

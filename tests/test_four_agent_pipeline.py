@@ -69,6 +69,27 @@ class _SampleSite:
                         "<a href='/contact'>View details for Bolt T-Shirt</a>"
                         "</body></html>"
                     )
+                elif self.path == "/shop_multi":
+                    body = (
+                        "<!doctype html><html><head><title>Catalog</title></head>"
+                        "<body><h1>Inventory</h1>"
+                        "<a id='cart' href='/contact'>Cart, empty</a>"
+                        "<button type='button'>Add to cart</button>"
+                        "<button type='button'>Add to cart</button>"
+                        "<a href='/item_bolt'>View details for Bolt T-Shirt</a>"
+                        "<a href='/item_bolt'>View details for Bolt T-Shirt</a>"
+                        "</body></html>"
+                    )
+                elif self.path == "/item_bolt":
+                    body = (
+                        "<!doctype html><html><head><title>Bolt T-Shirt</title></head>"
+                        "<body><h1>Bolt T-Shirt</h1>"
+                        "<a id='cart' href='/contact'>Cart, empty</a>"
+                        "<button type='button' id='addBtn' onclick=\""
+                        "document.getElementById('cart').textContent='Cart, 1 items';"
+                        "this.textContent='Remove';\">Add to cart</button>"
+                        "</body></html>"
+                    )
                 else:
                     body = ("<!doctype html><html><head><title>Sample Portal</title></head>"
                             "<body><h1>Sample Portal</h1>"
@@ -471,6 +492,59 @@ class TestLiveLocalFourAgentPipeline(unittest.TestCase):
                 )
         self.assertIn("/contact", res["final_url"])
         self.assertEqual(res["trajectory"][0]["action"], "View details for Bolt T-Shirt")
+
+    def test_navigator_opens_named_product_and_stops_adding_extra_items(self):
+        nav = NavigatorAgent()
+
+        def fake_llm(prompt, llm_config=None):
+            if "Quick completion check" in prompt:
+                return json.dumps({
+                    "goal_reached": "/contact" in prompt,
+                    "reason": "Opened cart.",
+                })
+            # On catalog (/shop_multi), LLM picks unlabeled Add to cart #2;
+            # on product page (/item_bolt), picks Add to cart; after adding,
+            # tries picking Add to cart / Remove again, proving Cart wins instead.
+            if "Add to cart #2" in prompt:
+                return json.dumps({
+                    "best_choice": "Add to cart #2",
+                    "ranked_backup": [],
+                    "action_inputs": {},
+                    "reasoning": "Add item to cart.",
+                    "safety_tags": {"Add to cart #2": 0},
+                })
+            if "Add to cart" in prompt:
+                return json.dumps({
+                    "best_choice": "Add to cart",
+                    "ranked_backup": [],
+                    "action_inputs": {},
+                    "reasoning": "Add Bolt T-Shirt to cart.",
+                    "safety_tags": {"Add to cart": 0},
+                })
+            return json.dumps({
+                "best_choice": "Cart, 1 items",
+                "ranked_backup": [],
+                "action_inputs": {},
+                "reasoning": "Open cart.",
+                "safety_tags": {"Cart, 1 items": 0},
+            })
+
+        with _SampleSite() as site:
+            with mock.patch.object(ae, "_invoke_llm_chat", side_effect=fake_llm):
+                res = asyncio.run(
+                    nav.run(
+                        url=site.base_url + "/shop_multi",
+                        goal="Add Bolt T-Shirt to cart and open cart",
+                        max_steps=5,
+                        headless=True,
+                        safety_mode="auto",
+                    )
+                )
+        actions = [t["action"] for t in res["trajectory"] if t.get("executed")]
+        self.assertEqual(actions[0], "View details for Bolt T-Shirt #2")
+        self.assertEqual(actions[1], "Add to cart")
+        self.assertEqual(actions[2], "Cart, 1 items")
+        self.assertNotIn("Add to cart #2", actions)
 
 
 if __name__ == "__main__":
