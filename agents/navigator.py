@@ -582,13 +582,17 @@ class NavigatorAgent:
                     _stop_words = {
                         "and", "the", "for", "with", "into", "from", "this", "that",
                         "open", "click", "page", "item", "add", "verify", "then",
+                        "shopping", "continue",
                     }
-                    _workflow_words = {"cart", "bag", "shopping", "checkout", "place", "order"}
+                    _workflow_words = {"cart", "bag", "checkout", "place", "order"}
                     goal_tokens = {
                         tok for tok in re.findall(r"[a-z0-9]{3,}", (goal or "").lower())
                         if tok not in _stop_words
                     }
                     item_tokens = goal_tokens - _workflow_words
+                    low_cur_url = (current_url or "").lower()
+                    on_cart_page = "/cart" in low_cur_url
+                    on_checkout_page = "/checkout" in low_cur_url
                     has_named_item_match = any(
                         (
                             obs.status_of(o) not in (ae.OBS_AMBIGUOUS, ae.OBS_HIDDEN, ae.OBS_OBSCURED)
@@ -608,7 +612,15 @@ class NavigatorAgent:
                         goal_with_context += (
                             f"\nCOMPLETED ACTIONS SO FAR (do NOT repeat completed steps; advance to the NEXT subgoal): {done_str}"
                         )
-                    if item_added_to_cart and not wants_multiple_items:
+                    if on_checkout_page:
+                        goal_with_context += (
+                            "\nCHECKOUT PAGE OPEN: Do NOT go back to 'Cart' or 'Cancel'. Fill any empty checkout fields ('First Name', 'Last Name', 'Zip/Postal Code') with safe placeholder strings if needed, or click 'Continue' / 'Finish'."
+                        )
+                    elif on_cart_page:
+                        goal_with_context += (
+                            "\nCART PAGE OPEN: You are ALREADY on the shopping cart page. Do NOT click 'Cart' or 'Continue Shopping' — click 'Checkout' (or finish goal verification) now."
+                        )
+                    elif item_added_to_cart and not wants_multiple_items:
                         goal_with_context += (
                             "\nCART STATUS: Target item has ALREADY been added to the cart. Do NOT click any more 'Add to cart' buttons; next open the Shopping Cart and proceed to Checkout."
                         )
@@ -718,6 +730,39 @@ class NavigatorAgent:
                             and re.match(r"^(add to cart|add to bag|add to basket)\b", low_opt)
                         ):
                             base += 120
+
+                        # Stage-aware Cart / Checkout workflow progression
+                        if on_cart_page:
+                            if (
+                                low_opt.startswith("cart")
+                                or "continue shopping" in low_opt
+                                or low_opt.startswith("back to")
+                            ):
+                                base += 80
+                            elif "checkout" in low_opt and any(
+                                k in (goal or "").lower()
+                                for k in ("checkout", "order", "buy", "pay")
+                            ):
+                                base -= 6.0
+                        elif on_checkout_page:
+                            if (
+                                low_opt.startswith("cart")
+                                or "continue shopping" in low_opt
+                                or low_opt in ("cancel", "back")
+                                or low_opt.startswith("back to")
+                            ):
+                                base += 80
+                            elif (
+                                low_opt in ("continue", "finish", "place order", "complete")
+                                or (
+                                    ae.operation_for_record(obs.record_for(opt)) in ae._INPUT_OPERATIONS
+                                    and opt not in filled_controls
+                                )
+                            ):
+                                base -= 6.0
+                        elif item_added_to_cart and not wants_multiple_items:
+                            if "continue shopping" in low_opt or low_opt.startswith("back to"):
+                                base += 40
 
                         rec = obs.record_for(opt)
                         m_tag = mech_tags.get(opt, 0)
@@ -969,6 +1014,7 @@ class NavigatorAgent:
                         recent_actions.append(chosen)
                         prev_action = chosen
                         prev_operation = operation
+                        url_changed_now = bool(page.url and page.url != current_url)
                         rec = {
                             "step": step,
                             "action": chosen,
@@ -981,7 +1027,7 @@ class NavigatorAgent:
                             "executed": True,
                             "reasoning": reasoning,
                             "url_after": page.url,
-                            "state_changed": False,
+                            "state_changed": url_changed_now,
                         }
                         trajectory.append(rec)
                         emit({"type": "action_executed", "agent": "navigator", **rec})
@@ -1013,8 +1059,26 @@ class NavigatorAgent:
                         page, DEFAULT_SELECTORS, ae.ENABLE_MECHANICAL_EXTERNAL_DETECTION
                     )
                     final_elements = fin_disc.get("options") or []
+                    if trajectory and trajectory[-1].get("executed"):
+                        fin_hash = ae.compute_node_hash(final_url, final_elements)
+                        if final_url != prev_obs.url if prev_obs else False:
+                            trajectory[-1]["state_changed"] = True
+                        elif prev_node is not None and fin_hash != prev_node:
+                            trajectory[-1]["state_changed"] = True
+                        trajectory[-1]["url_after"] = final_url
                 except Exception:
                     pass
+                if not stopped_reason and trajectory:
+                    last_exec = next((t for t in reversed(trajectory) if t.get("executed")), None)
+                    if last_exec and last_exec.get("state_changed"):
+                        done, done_reason = self._should_stop_check(
+                            goal=goal, url=final_url, title=final_title,
+                            page_text=final_text, trajectory=trajectory, subgoals=subgoals,
+                        )
+                        if done:
+                            stopped_reason = "NAVIGATOR_GOAL_REACHED"
+                            emit({"type": "status", "agent": "navigator",
+                                  "message": f"Goal reached: {done_reason}"})
                 if not stopped_reason:
                     stopped_reason = "MAX_DEPTH_EXHAUSTED"
                 if not headless and stopped_reason != "CANCELLED_BY_USER":

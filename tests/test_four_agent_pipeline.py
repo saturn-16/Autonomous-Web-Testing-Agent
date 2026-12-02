@@ -90,6 +90,22 @@ class _SampleSite:
                         "this.textContent='Remove';\">Add to cart</button>"
                         "</body></html>"
                     )
+                elif self.path == "/cart.html":
+                    body = (
+                        "<!doctype html><html><head><title>Cart</title></head>"
+                        "<body><h1>Your Cart</h1>"
+                        "<a href='/cart.html'>Cart, 1 items</a>"
+                        "<a href='/shop_multi'>Continue Shopping</a>"
+                        "<a href='/checkout-step-one.html'>Checkout</a>"
+                        "</body></html>"
+                    )
+                elif self.path == "/checkout-step-one.html":
+                    body = (
+                        "<!doctype html><html><head><title>Checkout</title></head>"
+                        "<body><h1>Checkout: Your Information</h1>"
+                        "<button type='button'>Continue</button>"
+                        "</body></html>"
+                    )
                 else:
                     body = ("<!doctype html><html><head><title>Sample Portal</title></head>"
                             "<body><h1>Sample Portal</h1>"
@@ -545,6 +561,40 @@ class TestLiveLocalFourAgentPipeline(unittest.TestCase):
         self.assertEqual(actions[1], "Add to cart")
         self.assertEqual(actions[2], "Cart, 1 items")
         self.assertNotIn("Add to cart #2", actions)
+
+    def test_navigator_chooses_checkout_over_continue_shopping_on_cart_page(self):
+        nav = NavigatorAgent()
+
+        def fake_llm(prompt, llm_config=None):
+            if "Quick completion check" in prompt:
+                reached = "/checkout-step-one.html" in prompt
+                return json.dumps({
+                    "goal_reached": reached,
+                    "reason": "Reached checkout." if reached else "Not yet.",
+                })
+            return json.dumps({
+                "best_choice": "Continue Shopping",
+                "ranked_backup": ["Cart, 1 items"],
+                "action_inputs": {},
+                "reasoning": "Shopping control.",
+                "safety_tags": {"Continue Shopping": 0, "Cart, 1 items": 0, "Checkout": 0},
+            })
+
+        with _SampleSite() as site:
+            with mock.patch.object(ae, "_invoke_llm_chat", side_effect=fake_llm):
+                res = asyncio.run(
+                    nav.run(
+                        url=site.base_url + "/cart.html",
+                        goal="Add Bolt T-Shirt to cart and open cart and checkout",
+                        max_steps=2,
+                        headless=True,
+                        safety_mode="auto",
+                    )
+                )
+        self.assertIn("/checkout-step-one.html", res["final_url"])
+        self.assertEqual(res["trajectory"][0]["action"], "Checkout")
+        self.assertTrue(res["trajectory"][0]["state_changed"])
+        self.assertEqual(res["stopped_reason"], "NAVIGATOR_GOAL_REACHED")
 
 
 if __name__ == "__main__":

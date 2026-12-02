@@ -131,8 +131,9 @@ class PlannerAgent:
         if (user_goal or "").strip():
             task_instruction = (
                 f"USER GOAL: {user_goal.strip()}\n"
-                "Break this goal into 2 to 5 concrete, observable subgoals using ONLY "
-                "the controls and pages discovered above."
+                "Break this goal into 2 to 5 concrete, observable subgoals matching ONLY "
+                "what the user requested (do not invent extra steps like checking an empty cart "
+                "unless the user asked for it)."
             )
         else:
             task_instruction = (
