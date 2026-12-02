@@ -19,6 +19,12 @@ import uuid
 import webbrowser
 
 from agents import run_autonomous_qa
+from agents.reporter import (
+    ReporterAgent,
+    _merge_step_records,
+    render_html_report,
+    render_markdown_report,
+)
 
 
 _INDEX_HTML = r"""<!DOCTYPE html>
@@ -80,6 +86,11 @@ _INDEX_HTML = r"""<!DOCTYPE html>
   .confirm-box .actions { display: flex; gap: 8px; margin-top: 8px; }
   .btn-ok { background: var(--ok); color: #08120c; }
   .btn-no { background: #303a46; color: var(--text); }
+  .report-bar { display: none; margin-top: 10px; padding: 10px; border-radius: 8px; border: 1px solid var(--ok); background: rgba(34,197,94,.08); gap: 8px; flex-wrap: wrap; align-items: center; }
+  .report-btn { display: inline-block; padding: 6px 10px; border-radius: 6px; font-size: 12px; font-weight: 600; text-decoration: none; color: #fff; background: var(--accent); }
+  .report-btn.sec { background: #303a46; color: var(--text); }
+  .saved-runs { margin-top: 10px; font-size: 12px; color: var(--muted); max-height: 130px; overflow-y: auto; display: flex; flex-direction: column; gap: 6px; }
+  .saved-item { display: flex; justify-content: space-between; align-items: center; gap: 8px; padding: 6px 8px; border-radius: 6px; border: 1px solid var(--border); background: #0b1015; }
 </style>
 </head>
 <body>
@@ -180,6 +191,16 @@ _INDEX_HTML = r"""<!DOCTYPE html>
       <div class="card">
         <h2>Live Agent Reasoning &amp; Verification</h2>
         <div id="feed" class="feed"></div>
+        <div id="reportBar" class="report-bar">
+          <b style="font-size:12px;color:#86efac;">Full Report Ready:</b>
+          <a id="repHtml" class="report-btn" target="_blank" href="#">View Full Report</a>
+          <a id="repMd" class="report-btn sec" href="#">Download .md</a>
+          <a id="repJson" class="report-btn sec" href="#">Download .json</a>
+        </div>
+        <div style="margin-top:12px;">
+          <h2 style="margin-bottom:6px;">Saved Reports</h2>
+          <div id="savedRuns" class="saved-runs">Loading saved reports...</div>
+        </div>
       </div>
     </div>
   </section>
@@ -236,6 +257,7 @@ let lastElements = [];
 async function startRun() {
   document.getElementById('feed').innerHTML = '';
   document.getElementById('buttons').innerHTML = 'Exploring...';
+  document.getElementById('reportBar').style.display = 'none';
   document.getElementById('liveScreen').style.display = 'none';
   document.getElementById('liveScreen').removeAttribute('src');
   document.getElementById('livePlaceholder').style.display = 'block';
@@ -340,8 +362,40 @@ async function pollStatus() {
     clearInterval(pollTimer);
     document.getElementById('startBtn').disabled = false;
     document.getElementById('stopBtn').style.display = 'none';
+    if (data.summary) {
+      showReportBar(currentRunId);
+      loadSavedRuns();
+    }
   }
 }
+
+function showReportBar(runId) {
+  const bar = document.getElementById('reportBar');
+  document.getElementById('repHtml').href = `/api/report?run_id=${encodeURIComponent(runId)}&format=html`;
+  document.getElementById('repMd').href = `/api/report?run_id=${encodeURIComponent(runId)}&format=md&download=1`;
+  document.getElementById('repJson').href = `/api/report?run_id=${encodeURIComponent(runId)}&format=json&download=1`;
+  bar.style.display = 'flex';
+}
+
+async function loadSavedRuns() {
+  try {
+    const res = await fetch('/api/runs');
+    const data = await res.json();
+    const box = document.getElementById('savedRuns');
+    const runs = data.runs || [];
+    if (!runs.length) {
+      box.textContent = 'No completed reports yet.';
+      return;
+    }
+    box.innerHTML = runs.slice(0, 8).map(r => (
+      `<div class="saved-item"><span><b>${esc(r.verdict || 'RUN')}</b> ${esc(r.url)}</span>` +
+      `<span><a class="report-btn sec" style="padding:3px 7px;" target="_blank" href="/api/report?run_id=${encodeURIComponent(r.run_id)}&format=html">HTML</a> ` +
+      `<a class="report-btn sec" style="padding:3px 7px;" href="/api/report?run_id=${encodeURIComponent(r.run_id)}&format=md&download=1">MD</a></span></div>`
+    )).join('');
+  } catch (e) {}
+}
+
+window.addEventListener('DOMContentLoaded', loadSavedRuns);
 </script>
 </body>
 </html>
@@ -349,9 +403,10 @@ async function pollStatus() {
 
 
 class _RunStore:
-    def __init__(self):
+    def __init__(self, report_dir="reports"):
         self._lock = threading.Lock()
         self.runs = {}
+        self.report_dir = report_dir
 
     def create(self, params):
         run_id = uuid.uuid4().hex[:12]
@@ -433,7 +488,18 @@ class _RunStore:
                 )
             )
             with self._lock:
-                self.runs[run_id]["summary"] = summary
+                st = self.runs[run_id]
+                st["summary"] = summary
+                events_snapshot = list(st["events"])
+            try:
+                ReporterAgent().save_run_reports(
+                    summary,
+                    events=events_snapshot,
+                    report_dir=self.report_dir,
+                    run_id=run_id,
+                )
+            except Exception:
+                pass
         except Exception as exc:
             self._emit(run_id, {"type": "error", "message": f"{type(exc).__name__}: {exc}"})
         finally:
@@ -466,6 +532,69 @@ class _RunStore:
             st["confirm_event"].set()
             return True
 
+    def list_runs(self):
+        items = []
+        seen = set()
+        with self._lock:
+            for rid, st in reversed(list(self.runs.items())):
+                sm = st.get("summary") or {}
+                if sm:
+                    seen.add(rid)
+                    items.append({
+                        "run_id": rid,
+                        "url": sm.get("url", ""),
+                        "verdict": sm.get("verdict", ""),
+                        "generated_at": sm.get("generated_at", ""),
+                    })
+        if os.path.isdir(self.report_dir):
+            files = sorted(
+                (f for f in os.listdir(self.report_dir) if f.endswith("_report.json")),
+                key=lambda f: os.path.getmtime(os.path.join(self.report_dir, f)),
+                reverse=True,
+            )
+            for fn in files[:15]:
+                rid = fn[: -len("_report.json")]
+                if rid in seen:
+                    continue
+                try:
+                    with open(os.path.join(self.report_dir, fn), "r", encoding="utf-8") as fh:
+                        sm = json.load(fh)
+                    items.append({
+                        "run_id": rid,
+                        "url": sm.get("url", ""),
+                        "verdict": sm.get("verdict", ""),
+                        "generated_at": sm.get("generated_at", ""),
+                    })
+                except Exception:
+                    pass
+        return items
+
+    def get_report(self, run_id, fmt="html"):
+        import re as _re
+        clean_id = _re.sub(r"[^A-Za-z0-9_-]", "", str(run_id or ""))
+        if not clean_id:
+            return None
+        fmt = fmt if fmt in ("html", "md", "json") else "html"
+        with self._lock:
+            st = self.runs.get(clean_id)
+            if st and st.get("summary"):
+                summary = st["summary"]
+                events = list(st["events"])
+                if fmt == "html":
+                    return render_html_report(summary, events, run_id=clean_id)
+                if fmt == "md":
+                    return render_markdown_report(summary, events, run_id=clean_id)
+                return json.dumps({
+                    **summary,
+                    "run_id": clean_id,
+                    "detailed_steps": _merge_step_records(summary, events),
+                }, indent=2, default=str)
+        path = os.path.join(self.report_dir, f"{clean_id}_report.{fmt}")
+        if os.path.isfile(path):
+            with open(path, "r", encoding="utf-8") as fh:
+                return fh.read()
+        return None
+
     def stop(self, run_id):
         with self._lock:
             st = self.runs.get(run_id)
@@ -483,10 +612,12 @@ def make_ui_server(host="127.0.0.1", port=8765, store=None):
         def log_message(self, *args):
             pass
 
-        def _send(self, body, status=200, content_type="application/json"):
+        def _send(self, body, status=200, content_type="application/json", disposition=None):
             raw = body.encode("utf-8") if isinstance(body, str) else body
             self.send_response(status)
             self.send_header("Content-Type", content_type)
+            if disposition:
+                self.send_header("Content-Disposition", disposition)
             self.send_header("Content-Length", str(len(raw)))
             self.end_headers()
             self.wfile.write(raw)
@@ -496,6 +627,26 @@ def make_ui_server(host="127.0.0.1", port=8765, store=None):
             parsed = urlparse(self.path)
             if parsed.path in ("/", "/index.html"):
                 self._send(_INDEX_HTML, content_type="text/html; charset=utf-8")
+                return
+            if parsed.path == "/api/runs":
+                self._send(json.dumps({"runs": store.list_runs()}, default=str))
+                return
+            if parsed.path == "/api/report":
+                qs = parse_qs(parsed.query)
+                run_id = (qs.get("run_id") or [""])[0]
+                fmt = ((qs.get("format") or ["html"])[0] or "html").lower()
+                download = (qs.get("download") or ["0"])[0] in ("1", "true", "yes")
+                content = store.get_report(run_id, fmt=fmt)
+                if content is None:
+                    self._send(json.dumps({"error": "report not found"}), status=404)
+                    return
+                ctype = {
+                    "html": "text/html; charset=utf-8",
+                    "md": "text/markdown; charset=utf-8",
+                    "json": "application/json; charset=utf-8",
+                }.get(fmt, "text/plain; charset=utf-8")
+                disp = f'attachment; filename="qa-report-{run_id}.{fmt}"' if download else None
+                self._send(content, content_type=ctype, disposition=disp)
                 return
             if parsed.path == "/api/status":
                 qs = parse_qs(parsed.query)
@@ -581,6 +732,7 @@ def main(argv=None):
     parser.add_argument("--password", default=None)
     parser.add_argument("--ui", action="store_true", help="Force Live Web UI")
     parser.add_argument("--port", type=int, default=8765)
+    parser.add_argument("--report-dir", default="reports", help="Directory to save JSON/MD/HTML run reports")
     args = parser.parse_args(argv)
 
     if args.url and not args.ui:
@@ -590,6 +742,13 @@ def main(argv=None):
         if args.model:
             llm_cfg["model"] = args.model
         creds = {"username": args.username, "password": args.password} if (args.username and args.password) else None
+        cli_events = []
+
+        def _cli_collect(evt):
+            if not (isinstance(evt, dict) and evt.get("type") == "browser_frame"):
+                cli_events.append(evt)
+            _cli_print_event(evt)
+
         summary = asyncio.run(
             run_autonomous_qa(
                 url=args.url,
@@ -599,14 +758,18 @@ def main(argv=None):
                 safety_mode=args.safety,
                 credentials=creds,
                 llm_config=llm_cfg or None,
-                on_event=_cli_print_event,
+                on_event=_cli_collect,
                 on_confirm=_cli_confirm,
             )
         )
+        saved = ReporterAgent().save_run_reports(
+            summary, events=cli_events, report_dir=args.report_dir
+        )
         print(f"\n[RESULT] {summary['verdict']} | actions={summary['actions_executed']} | final_url={summary['final_url']}")
+        print(f"[REPORT] HTML={saved['html']} | MD={saved['md']} | JSON={saved['json']}", flush=True)
         return 0 if summary["verdict"] in ("PASS", "BLOCKED") else 1
 
-    srv = make_ui_server(port=args.port)
+    srv = make_ui_server(port=args.port, store=_RunStore(report_dir=args.report_dir))
     url = f"http://127.0.0.1:{srv.server_address[1]}/"
     print(f"[UI] Autonomous Web Testing Agent running at {url}", flush=True)
     try:

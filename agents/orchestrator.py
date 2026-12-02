@@ -80,7 +80,7 @@ async def run_autonomous_qa(*, url, goal="", max_steps=15, headless=False,
     )
     summary = reporter.build_summary(
         url=target_url, plan=plan, nav_result=nav_result,
-        audit_result=audit_result, memory_path=mem_path,
+        audit_result=audit_result, memory_path=mem_path, snapshot=snapshot,
     )
     emit({"type": "run_complete", "agent": "reporter", "summary": summary})
     return summary

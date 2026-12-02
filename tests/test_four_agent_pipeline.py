@@ -352,6 +352,83 @@ class TestLiveLocalFourAgentPipeline(unittest.TestCase):
         self.assertEqual(st["frame_seq"], 1)
         self.assertEqual(st["frame"]["caption"], "Hovering Login")
 
+    def test_reporter_saves_and_server_serves_html_md_json_reports(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            store = web_app._RunStore(report_dir=tmp)
+            reporter = ReporterAgent()
+            summary = reporter.build_summary(
+                url="https://example.test/",
+                plan={
+                    "goal": "Open Contact <Page>",
+                    "subgoals": ["Click Contact Page"],
+                    "rationale": "Checks navigation.",
+                    "source": "user",
+                },
+                nav_result={
+                    "stopped_reason": "NAVIGATOR_GOAL_REACHED",
+                    "final_url": "https://example.test/contact",
+                    "final_title": "Contact",
+                    "final_text": "Email: qa@sample.test",
+                    "final_elements": ["Home"],
+                    "reflections": [],
+                    "trajectory": [{
+                        "step": 1,
+                        "action": "Contact Page",
+                        "operation": "navigate",
+                        "input_redacted": "",
+                        "executed": True,
+                        "reasoning": "Opens contact details.",
+                        "outcome": "clicked",
+                        "url_after": "https://example.test/contact",
+                        "state_changed": True,
+                    }],
+                },
+                audit_result={
+                    "verdict": "PASS",
+                    "confidence": 0.98,
+                    "explanation": "Reached /contact cleanly.",
+                    "evidence": ["URL moved to /contact"],
+                    "issues_found": [],
+                },
+            )
+            events = [
+                {
+                    "type": "elements_analyzed",
+                    "step": 1,
+                    "url": "https://example.test/",
+                    "count": 2,
+                    "elements": [{"label": "Contact Page"}, {"label": "Home"}],
+                },
+                {
+                    "type": "ai_decision",
+                    "step": 1,
+                    "chosen": "Contact Page",
+                    "reasoning": "Opens contact details.",
+                    "used_fallback": False,
+                },
+            ]
+            saved = reporter.save_run_reports(summary, events=events, report_dir=tmp, run_id="rep123")
+            for k in ("json", "md", "html"):
+                self.assertTrue(os.path.isfile(saved[k]))
+
+            srv = web_app.make_ui_server(port=0, store=store)
+            thread = threading.Thread(target=srv.serve_forever, daemon=True)
+            thread.start()
+            try:
+                base = f"http://127.0.0.1:{srv.server_address[1]}"
+                opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+                runs_json = json.loads(opener.open(base + "/api/runs", timeout=5).read().decode("utf-8"))
+                self.assertEqual(runs_json["runs"][0]["run_id"], "rep123")
+                html_rep = opener.open(base + "/api/report?run_id=rep123&format=html", timeout=5).read().decode("utf-8")
+                self.assertIn("Open Contact &lt;Page&gt;", html_rep)
+                self.assertIn("Opens contact details.", html_rep)
+                md_rep = opener.open(base + "/api/report?run_id=rep123&format=md", timeout=5).read().decode("utf-8")
+                self.assertIn("Contact Page", md_rep)
+                self.assertIn("qa@sample.test", md_rep)
+            finally:
+                srv.shutdown()
+                srv.server_close()
+
 
 if __name__ == "__main__":
     unittest.main()

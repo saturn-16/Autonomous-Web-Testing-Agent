@@ -7,5 +7,6 @@ __pycache__/
 scan_report_*.md
 recon_report_*.md
 
-# Persistent website memory (per-site, machine-local, never shared)
+# Persistent website memory & run reports (per-site, machine-local, never shared)
 recon_memory/
+reports/
