@@ -1358,7 +1358,7 @@ DOM_EXTRACT_JS = """(args) => {
     const occluded = {};
     const dismiss_candidates = [];
     const pageOrigin = window.location.origin;
-    let counter = 0;
+    document.querySelectorAll('[' + idAttr + ']').forEach(e => e.removeAttribute(idAttr)); let counter = 0;
 
     // Accessible-ish role inference without any site knowledge.
     function roleOf(el) {

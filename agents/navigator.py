@@ -276,6 +276,7 @@ class NavigatorAgent:
         last_login_error = ""
         missing_input_retries = 0
         filled_controls = set()
+        last_outgoing_filled_count = {}
         ambiguous_labels = set()
         reflections = []
         recent_actions = []
@@ -413,12 +414,17 @@ class NavigatorAgent:
                     visited_nodes[node_hash] = visited_nodes.get(node_hash, 0) + 1
                     if obs_diff.get("url_changed"):
                         filled_controls.clear()
+                        last_outgoing_filled_count.clear()
 
-                    # Detect futile no-op OR multi-step oscillation (e.g. Login <-> Dismiss error)
+                    # Detect futile no-op OR multi-step oscillation (e.g. Login <-> Dismiss error).
+                    # Returning to a node after filling NEW form inputs is forward progress, not a stall.
                     if prev_node is not None and prev_action is not None:
                         t_key = (prev_node, prev_action, node_hash)
                         transition_counts[t_key] = transition_counts.get(t_key, 0) + 1
                         is_input_step = prev_operation in ae._INPUT_OPERATIONS
+                        made_input_progress = (
+                            len(filled_controls) > last_outgoing_filled_count.get(node_hash, 0)
+                        )
                         is_same_node = (
                             node_hash == prev_node
                             and not obs_diff.get("url_changed")
@@ -428,6 +434,7 @@ class NavigatorAgent:
                             not is_same_node
                             and not is_input_step
                             and not obs_diff.get("url_changed")
+                            and not made_input_progress
                             and visited_nodes.get(node_hash, 0) >= 2
                             and transition_counts[t_key] >= 1
                         )
@@ -633,6 +640,8 @@ class NavigatorAgent:
                             base += ae.COST_FOR_SAFETY_DESTRUCTIVE
                         base += edge_weights.get((node_hash, opt), 0)
                         base += node_action_counts.get((node_hash, opt), 0) * 15
+                        if opt in filled_controls:
+                            base += 25
                         if opt in ambiguous_labels or obs.status_of(opt) in (
                             ae.OBS_AMBIGUOUS, ae.OBS_HIDDEN, ae.OBS_OBSCURED
                         ):
@@ -817,10 +826,12 @@ class NavigatorAgent:
                         if operation in ae._INPUT_OPERATIONS:
                             filled_controls.add(chosen)
                             missing_input_retries = 0
+                            login_error_seen = False
                             edge_weights[(node_hash, chosen)] = (
                                 edge_weights.get((node_hash, chosen), 1) + 25
                             )
                         else:
+                            last_outgoing_filled_count[node_hash] = len(filled_controls)
                             edge_weights[(node_hash, chosen)] = (
                                 edge_weights.get((node_hash, chosen), 1) + 5
                             )

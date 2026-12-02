@@ -44,15 +44,18 @@ class _SampleSite:
                     body = (
                         "<!doctype html><html><head><title>Login</title></head>"
                         "<body><h1>Sign In</h1>"
-                        "<input type='text' aria-label='Username' placeholder='Username'>"
-                        "<input type='password' aria-label='Password' placeholder='Password'>"
+                        "<input id='u' type='text' aria-label='Username' placeholder='Username'>"
+                        "<input id='p' type='password' aria-label='Password' placeholder='Password'>"
                         "<div id='err' style='display:none'>"
-                        "<span>Username is required</span>"
+                        "<span>Password is required</span>"
                         "<button type='button' id='dismiss' onclick=\""
                         "document.getElementById('err').style.display='none'\">Dismiss error</button>"
                         "</div>"
                         "<button type='button' id='loginBtn' onclick=\""
-                        "document.getElementById('err').style.display='block'\">Login</button>"
+                        "if (document.getElementById('u').value && document.getElementById('p').value) {"
+                        " window.location.href='/contact'; }"
+                        " else { document.getElementById('err').style.display='block'; }"
+                        "\">Login</button>"
                         "</body></html>"
                     )
                 else:
@@ -238,6 +241,73 @@ class TestLiveLocalFourAgentPipeline(unittest.TestCase):
         self.assertEqual(res["stopped_reason"], "STOPPED_NEEDS_CREDENTIALS")
         self.assertLessEqual(len(res["trajectory"]), 6)
         self.assertTrue(any(e.get("type") == "barrier" for e in events))
+
+    def test_navigator_allows_retry_after_filling_missing_password(self):
+        nav = NavigatorAgent()
+        # Replay exact sequence:
+        # 1. Fill Username -> 2. Click Login (triggers 'Password is required' + Dismiss error)
+        # 3. Fill Password -> 4. Click Dismiss error (returns to H0 with both fields filled)
+        # 5. Click Login again -> navigates to /contact!
+        nav_steps = iter([
+            json.dumps({
+                "best_choice": "Username",
+                "ranked_backup": ["Password", "Login"],
+                "action_inputs": {"Username": "alice_demo"},
+                "reasoning": "Enter username first.",
+                "safety_tags": {"Username": 0, "Password": 0, "Login": 0},
+            }),
+            json.dumps({
+                "best_choice": "Login",
+                "ranked_backup": ["Password"],
+                "action_inputs": {},
+                "reasoning": "Try login.",
+                "safety_tags": {"Username": 0, "Password": 0, "Login": 0},
+            }),
+            json.dumps({
+                "best_choice": "Password",
+                "ranked_backup": ["Dismiss error", "Login"],
+                "action_inputs": {"Password": "demo_value_1"},
+                "reasoning": "Fill missing password.",
+                "safety_tags": {"Username": 0, "Password": 0, "Dismiss error": 0, "Login": 0},
+            }),
+            json.dumps({
+                "best_choice": "Dismiss error",
+                "ranked_backup": ["Login"],
+                "action_inputs": {},
+                "reasoning": "Dismiss old error banner.",
+                "safety_tags": {"Username": 0, "Password": 0, "Dismiss error": 0, "Login": 0},
+            }),
+            json.dumps({
+                "best_choice": "Login",
+                "ranked_backup": [],
+                "action_inputs": {},
+                "reasoning": "Both fields filled; click Login now.",
+                "safety_tags": {"Username": 0, "Password": 0, "Login": 0},
+            }),
+        ])
+
+        def fake_llm(prompt, llm_config=None):
+            if "Quick completion check" in prompt:
+                reached = "/contact" in prompt
+                return json.dumps({
+                    "goal_reached": reached,
+                    "reason": "Reached /contact." if reached else "Not yet.",
+                })
+            return next(nav_steps)
+
+        with _SampleSite() as site:
+            with mock.patch.object(ae, "_invoke_llm_chat", side_effect=fake_llm):
+                res = asyncio.run(
+                    nav.run(
+                        url=site.base_url + "/login_loop",
+                        goal="Open contact page after login",
+                        max_steps=8,
+                        headless=True,
+                        safety_mode="auto",
+                    )
+                )
+        self.assertEqual(res["stopped_reason"], "NAVIGATOR_GOAL_REACHED")
+        self.assertIn("/contact", res["final_url"])
 
     def test_ui_server_serves_dashboard_and_status(self):
         srv = web_app.make_ui_server(port=0)
