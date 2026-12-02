@@ -56,6 +56,20 @@ class AuditorAgent:
 
         # Hard mechanical guard: if explicit config evidence failed or contradicted,
         # or if halted by safety/access-control, preserve that truth.
+        if stopped_reason == "STOPPED_NEEDS_CREDENTIALS":
+            return {
+                "verdict": "BLOCKED",
+                "confidence": 1.0,
+                "evidence": [f"Halted cleanly at boundary: {stopped_reason}"],
+                "issues_found": [
+                    "Login form requires valid credentials (username/password) that were not supplied or accepted."
+                ],
+                "explanation": (
+                    "Execution stopped cleanly instead of looping on the login screen; "
+                    "supply valid credentials (or include them in the run form) to proceed."
+                ),
+            }
+
         if stopped_reason in ("STOPPED_AWAITING_CONFIRMATION", "BLOCKED_BY_ACCESS_CONTROL"):
             return {
                 "verdict": "BLOCKED",

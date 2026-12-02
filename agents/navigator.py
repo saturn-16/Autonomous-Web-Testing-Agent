@@ -12,6 +12,7 @@ At each step on a live Playwright Chromium page:
 
 from __future__ import annotations
 
+import asyncio
 import json
 import re
 
@@ -23,6 +24,123 @@ import automation_engine as ae
 DEFAULT_SELECTORS = (
     "button, a, [role='button'], [role='link'], input, select, textarea, [onclick]"
 )
+
+_LOGIN_ERROR_RE = re.compile(
+    r"(username is required|password is required|invalid credentials|do not match|"
+    r"incorrect username|incorrect password|login failed|please log in|"
+    r"sign in to continue|authentication required)",
+    re.IGNORECASE,
+)
+
+
+def _has_password_form(records):
+    """Return True if extracted page records contain an input[type=password] field."""
+    for rec in (records or []):
+        if isinstance(rec, dict) and str(rec.get("type") or "").lower() == "password":
+            return True
+    return False
+
+
+async def _update_showcase_hud(page, title, detail="", *, headless=True):
+    """Render a non-intrusive floating status HUD in headed demo mode.
+
+    Attached to documentElement (outside body) so body.innerText extraction and
+    DOM control discovery remain completely unaffected.
+    """
+    if headless:
+        return
+    try:
+        await page.evaluate(
+            """([title, detail]) => {
+                let hud = document.getElementById('__autonomous_qa_hud__');
+                if (!hud) {
+                    hud = document.createElement('div');
+                    hud.id = '__autonomous_qa_hud__';
+                    hud.setAttribute('aria-hidden', 'true');
+                    hud.style.cssText = [
+                        'position:fixed',
+                        'right:16px',
+                        'bottom:16px',
+                        'z-index:2147483647',
+                        'max-width:380px',
+                        'padding:10px 14px',
+                        'border-radius:10px',
+                        'background:rgba(13,17,23,0.92)',
+                        'color:#e6edf3',
+                        'border:1px solid #3fb950',
+                        'box-shadow:0 8px 24px rgba(0,0,0,0.45)',
+                        'font-family:system-ui,-apple-system,Segoe UI,sans-serif',
+                        'font-size:12px',
+                        'line-height:1.4',
+                        'pointer-events:none',
+                    ].join(';');
+                    document.documentElement.appendChild(hud);
+                }
+                hud.replaceChildren();
+                const strong = document.createElement('div');
+                strong.style.cssText = 'font-weight:700;color:#58a6ff;margin-bottom:2px;';
+                strong.textContent = title || 'Autonomous QA Agent';
+                hud.appendChild(strong);
+                if (detail) {
+                    const sub = document.createElement('div');
+                    sub.style.cssText = 'color:#c9d1d9;word-break:break-word;';
+                    sub.textContent = detail;
+                    hud.appendChild(sub);
+                }
+            }""",
+            [str(title or ""), str(detail or "")],
+        )
+    except Exception:
+        pass
+
+
+async def _hover_and_highlight_choice(page, locator, chosen, reasoning, *, headless=True):
+    """Visibly scroll to, outline, and hover over the agent's final chosen control."""
+    if headless or locator is None:
+        return
+    try:
+        await _update_showcase_hud(
+            page,
+            f"Hovering Final Choice: {chosen}",
+            (reasoning or "")[:140],
+            headless=headless,
+        )
+        await locator.scroll_into_view_if_needed(timeout=2000)
+        await locator.evaluate(
+            """(el) => {
+                el.dataset.qaPrevOutline = el.style.outline || '';
+                el.dataset.qaPrevShadow = el.style.boxShadow || '';
+                el.dataset.qaPrevTransition = el.style.transition || '';
+                el.style.transition = 'outline 0.15s ease, box-shadow 0.15s ease';
+                el.style.outline = '3px solid #3fb950';
+                el.style.boxShadow = '0 0 0 4px rgba(63, 185, 80, 0.35), 0 0 18px rgba(88, 166, 255, 0.55)';
+            }"""
+        )
+        await locator.hover(timeout=2500)
+        await asyncio.sleep(0.55)
+    except Exception:
+        pass
+
+
+async def _clear_highlight_choice(locator, *, headless=True):
+    """Restore element styling after the visual hover & click."""
+    if headless or locator is None:
+        return
+    try:
+        await locator.evaluate(
+            """(el) => {
+                if ('qaPrevOutline' in el.dataset) {
+                    el.style.outline = el.dataset.qaPrevOutline;
+                    el.style.boxShadow = el.dataset.qaPrevShadow || '';
+                    el.style.transition = el.dataset.qaPrevTransition || '';
+                    delete el.dataset.qaPrevOutline;
+                    delete el.dataset.qaPrevShadow;
+                    delete el.dataset.qaPrevTransition;
+                }
+            }"""
+        )
+    except Exception:
+        pass
 
 
 def _is_destructive_control(label, record, ai_safety_tag):
@@ -100,11 +218,21 @@ class NavigatorAgent:
         emit = on_event or (lambda evt: None)
         trajectory = []
         edge_weights = {}
+        visited_nodes = {}
+        transition_counts = {}
+        node_action_counts = {}
+        last_node_out = {}
+        oscillation_hits = 0
+        login_error_seen = False
+        missing_input_retries = 0
+        filled_controls = set()
+        ambiguous_labels = set()
         reflections = []
         recent_actions = []
         prev_obs = None
         prev_node = None
         prev_action = None
+        prev_operation = None
         stopped_reason = ""
         final_url = url
         final_title = ""
@@ -132,8 +260,20 @@ class NavigatorAgent:
                       "message": f"Opening {url} in Chromium (headless={headless})..."})
                 await page.goto(url, wait_until="domcontentloaded", timeout=30000)
                 await ae.safe_wait_for_load(page)
+                if not headless:
+                    try:
+                        await page.bring_to_front()
+                    except Exception:
+                        pass
+                    await _update_showcase_hud(
+                        page,
+                        "Autonomous QA Agent Active",
+                        f"Analyzing page controls for: {goal[:90]}",
+                        headless=headless,
+                    )
 
                 creds = credentials if isinstance(credentials, dict) else {}
+                has_creds = bool(creds.get("username") and creds.get("password"))
                 if creds.get("username") and creds.get("password"):
                     try:
                         pw_field = page.locator("input[type='password']").first
@@ -211,12 +351,36 @@ class NavigatorAgent:
                         break
 
                     node_hash = ae.compute_node_hash(current_url, options)
+                    visited_nodes[node_hash] = visited_nodes.get(node_hash, 0) + 1
+                    if obs_diff.get("url_changed"):
+                        filled_controls.clear()
 
-                    # Detect if previous action changed nothing
+                    # Detect futile no-op OR multi-step oscillation (e.g. Login <-> Dismiss error)
                     if prev_node is not None and prev_action is not None:
-                        if node_hash == prev_node and not obs_diff.get("url_changed"):
+                        t_key = (prev_node, prev_action, node_hash)
+                        transition_counts[t_key] = transition_counts.get(t_key, 0) + 1
+                        is_input_step = prev_operation in ae._INPUT_OPERATIONS
+                        is_same_node = (
+                            node_hash == prev_node
+                            and not obs_diff.get("url_changed")
+                            and not is_input_step
+                        )
+                        is_revisit_cycle = (
+                            not is_same_node
+                            and not is_input_step
+                            and not obs_diff.get("url_changed")
+                            and visited_nodes.get(node_hash, 0) >= 2
+                            and transition_counts[t_key] >= 1
+                        )
+                        if is_input_step:
+                            if trajectory:
+                                trajectory[-1]["state_changed"] = True
+                                trajectory[-1]["url_after"] = current_url
+                        elif is_same_node:
                             old_cost = edge_weights.get((prev_node, prev_action), 1)
-                            edge_weights[(prev_node, prev_action)] = old_cost + ae.FUTILE_ACTION_PENALTY
+                            edge_weights[(prev_node, prev_action)] = (
+                                old_cost + ae.FUTILE_ACTION_PENALTY
+                            )
                             note = self.reflect_on_failure(
                                 goal=goal, url=current_url, action=prev_action,
                                 reason="Page state and URL did not change after interacting.",
@@ -225,9 +389,54 @@ class NavigatorAgent:
                             reflections.append(note)
                             emit({"type": "reflection", "agent": "navigator",
                                   "step": step, "action": prev_action, "note": note})
+                        elif is_revisit_cycle:
+                            oscillation_hits += 1
+                            edge_weights[(prev_node, prev_action)] = (
+                                edge_weights.get((prev_node, prev_action), 1) + 150
+                            )
+                            prior_out = last_node_out.get(node_hash)
+                            if prior_out:
+                                edge_weights[(node_hash, prior_out)] = (
+                                    edge_weights.get((node_hash, prior_out), 1) + 150
+                                )
+                            note = (
+                                f"Detected state oscillation returning to previous UI state via "
+                                f"'{prev_action}'. Avoid repeating '{prior_out or prev_action}' "
+                                f"and fill missing required fields or choose a new path."
+                            )
+                            reflections.append(note)
+                            emit({"type": "reflection", "agent": "navigator",
+                                  "step": step, "action": prev_action, "note": note})
                         elif trajectory:
                             trajectory[-1]["state_changed"] = True
                             trajectory[-1]["url_after"] = current_url
+
+                    # Track whether a login error banner appeared at any step
+                    if _LOGIN_ERROR_RE.search(ui_text or ""):
+                        login_error_seen = True
+
+                    # Stop cleanly on an unauthenticated login wall instead of spinning 50 steps
+                    if (
+                        not has_creds
+                        and step >= 3
+                        and _has_password_form(records)
+                        and (
+                            oscillation_hits >= 2
+                            or (oscillation_hits >= 1 and login_error_seen)
+                        )
+                    ):
+                        stopped_reason = "STOPPED_NEEDS_CREDENTIALS"
+                        emit({
+                            "type": "barrier",
+                            "agent": "navigator",
+                            "step": step,
+                            "reason": (
+                                "Login form requires valid credentials (or input values) "
+                                "and is repeating the same error loop without advancing."
+                            ),
+                            "url": current_url,
+                        })
+                        break
 
                     prev_obs = obs
                     prev_node = node_hash
@@ -262,8 +471,14 @@ class NavigatorAgent:
                         break
 
                     # Check completion only if the most recent executed step actually changed state
+                    # and wasn't simply filling out a form field prior to submitting.
                     last_exec = next((t for t in reversed(trajectory) if t.get("executed")), None)
-                    if step > 1 and last_exec and last_exec.get("state_changed"):
+                    if (
+                        step > 1
+                        and last_exec
+                        and last_exec.get("state_changed")
+                        and last_exec.get("operation") not in ae._INPUT_OPERATIONS
+                    ):
                         done, done_reason = self._should_stop_check(
                             goal=goal, url=current_url, title=title,
                             page_text=ui_text, trajectory=trajectory, subgoals=subgoals,
@@ -276,6 +491,22 @@ class NavigatorAgent:
 
                     # Build prompt context including reflections and memory hints
                     goal_with_context = goal
+                    exec_steps = [t for t in trajectory if t.get("executed")]
+                    if exec_steps:
+                        done_str = " -> ".join(
+                            f"{t['action']}" for t in exec_steps[-5:]
+                        )
+                        goal_with_context += (
+                            f"\nCOMPLETED ACTIONS SO FAR (do NOT repeat completed steps; advance to the NEXT subgoal): {done_str}"
+                        )
+                    if filled_controls:
+                        goal_with_context += (
+                            "\nINPUT FIELDS ALREADY FILLED ON THIS PAGE (now fill any remaining empty fields or click Submit/Login): "
+                            + json.dumps(sorted(filled_controls))
+                        )
+                    goal_with_context += (
+                        '\nIMPORTANT: Whenever choosing a text/password input field, you MUST provide a concrete non-empty value in "action_inputs": {"<control>": "<value>"}.'
+                    )
                     if reflections:
                         goal_with_context += (
                             "\nSELF-REFLECTION FROM PREVIOUS ATTEMPTS: "
@@ -287,13 +518,20 @@ class NavigatorAgent:
                             + json.dumps(memory_hints["outcomes"][:2], default=str)
                         )
 
+                    await _update_showcase_hud(
+                        page,
+                        f"Step {step}/{max_steps}: Analyzing {len(safe_options)} Controls",
+                        f"Choosing best action toward goal: {goal[:80]}",
+                        headless=headless,
+                    )
+
                     decision = ae.ask_ai_navigator(
                         safe_options,
                         goal_with_context,
                         recent_actions,
                         page_url=current_url,
                         page_title=title,
-                        page_text_snippet=(ui_text or "")[:420],
+                        page_text_snippet=(ui_text or "")[:900],
                         step_index=step,
                         max_steps=max_steps,
                         mechanical_safety_tags=mech_tags,
@@ -310,7 +548,10 @@ class NavigatorAgent:
                     if decision:
                         if decision.get("best_choice") in safe_options:
                             ranked.append(decision["best_choice"])
-                        for b in decision.get("ranked_backup") or []:
+                        backups = decision.get("ranked_backup") or []
+                        if isinstance(backups, str):
+                            backups = [backups]
+                        for b in backups:
                             if b in safe_options and b not in ranked:
                                 ranked.append(b)
                     for opt in safe_options:
@@ -326,15 +567,37 @@ class NavigatorAgent:
                         elif a_tag == ae.SAFETY_DESTRUCTIVE and base > 1:
                             base += ae.COST_FOR_SAFETY_DESTRUCTIVE
                         base += edge_weights.get((node_hash, opt), 0)
+                        base += node_action_counts.get((node_hash, opt), 0) * 15
+                        if opt in ambiguous_labels or obs.status_of(opt) in (
+                            ae.OBS_AMBIGUOUS, ae.OBS_HIDDEN, ae.OBS_OBSCURED
+                        ):
+                            base += 500
                         return base
 
                     candidates = [o for o in safe_options if _score(o) < 999]
                     if not candidates:
-                        stopped_reason = "GRAPH_COMPLETELY_EXHAUSTED"
+                        if not has_creds and _has_password_form(records):
+                            stopped_reason = "STOPPED_NEEDS_CREDENTIALS"
+                            emit({
+                                "type": "barrier",
+                                "agent": "navigator",
+                                "step": step,
+                                "reason": (
+                                    "Login form requires valid credentials (or input values) "
+                                    "to advance past authentication."
+                                ),
+                                "url": current_url,
+                            })
+                        else:
+                            stopped_reason = "GRAPH_COMPLETELY_EXHAUSTED"
                         break
 
                     chosen = min(candidates, key=_score)
-                    reasoning = (decision or {}).get("reasoning") or "Selected lowest-cost grounded control."
+                    used_fallback = not bool(decision and decision.get("reasoning"))
+                    reasoning = (
+                        (decision or {}).get("reasoning")
+                        or "Fallback heuristic (LLM did not return structured reasoning) — selected lowest-cost grounded control."
+                    )
 
                     emit({
                         "type": "ai_decision",
@@ -342,6 +605,7 @@ class NavigatorAgent:
                         "step": step,
                         "chosen": chosen,
                         "reasoning": reasoning,
+                        "used_fallback": used_fallback,
                         "ranked_top": candidates[:5],
                         "input_supplied": (
                             "[redacted]" if (obs.record_for(chosen) or {}).get("sensitive")
@@ -404,12 +668,52 @@ class NavigatorAgent:
                     ground_code = ae.validate_action_grounding(
                         intent, obs, policy=ae.SafetyPolicy(mode="allow")
                     )
+                    missing_empty_fill = (
+                        operation == ae.OP_FILL and str(req_input or "").strip() == ""
+                    )
+                    if ground_code == ae.GROUND_MISSING_INPUT or missing_empty_fill:
+                        missing_input_retries += 1
+                        edge_weights[(node_hash, chosen)] = (
+                            edge_weights.get((node_hash, chosen), 1) + 10
+                        )
+                        note = (
+                            f"Control '{chosen}' needs a non-empty value in "
+                            f"action_inputs['{chosen}']. Look for test values in the page text or supply user-provided credentials."
+                        )
+                        reflections.append(note)
+                        trajectory.append({
+                            "step": step, "action": chosen, "operation": operation,
+                            "executed": False, "error": note, "reflection": note,
+                        })
+                        emit({"type": "reflection", "agent": "navigator",
+                              "step": step, "action": chosen, "note": note})
+                        prev_action = None
+                        prev_operation = None
+                        if (
+                            missing_input_retries >= 3
+                            and not has_creds
+                            and _has_password_form(records)
+                        ):
+                            stopped_reason = "STOPPED_NEEDS_CREDENTIALS"
+                            emit({
+                                "type": "barrier",
+                                "agent": "navigator",
+                                "step": step,
+                                "reason": (
+                                    "Login form requires username/password input values "
+                                    "that were not provided."
+                                ),
+                                "url": current_url,
+                            })
+                            break
+                        continue
                     if ground_code != ae.GROUND_OK:
                         reason = ae.grounding_message(ground_code, intent)
                         edge_weights[(node_hash, chosen)] = 999
-                        note = self.reflect_on_failure(
-                            goal=goal, url=current_url, action=chosen,
-                            reason=reason, available_elements=safe_options,
+                        ambiguous_labels.add(chosen)
+                        note = (
+                            f"Control '{chosen}' could not be grounded safely ({reason}); "
+                            f"choose a uniquely named control or next subgoal target instead."
                         )
                         reflections.append(note)
                         trajectory.append({
@@ -419,16 +723,37 @@ class NavigatorAgent:
                         emit({"type": "reflection", "agent": "navigator",
                               "step": step, "action": chosen, "note": note})
                         prev_action = None
+                        prev_operation = None
                         continue
 
                     locator, _ = await ae.build_locator_for_edge(
                         page, chosen, hints, agent_ids=agent_id_map
                     )
                     try:
-                        outcome = await ae.execute_action(page, locator, intent)
-                        edge_weights[(node_hash, chosen)] = edge_weights.get((node_hash, chosen), 1) + 2
+                        await _hover_and_highlight_choice(
+                            page, locator, chosen, reasoning, headless=headless
+                        )
+                        try:
+                            outcome = await ae.execute_action(page, locator, intent)
+                        finally:
+                            await _clear_highlight_choice(locator, headless=headless)
+                        node_action_counts[(node_hash, chosen)] = (
+                            node_action_counts.get((node_hash, chosen), 0) + 1
+                        )
+                        last_node_out[node_hash] = chosen
+                        if operation in ae._INPUT_OPERATIONS:
+                            filled_controls.add(chosen)
+                            missing_input_retries = 0
+                            edge_weights[(node_hash, chosen)] = (
+                                edge_weights.get((node_hash, chosen), 1) + 25
+                            )
+                        else:
+                            edge_weights[(node_hash, chosen)] = (
+                                edge_weights.get((node_hash, chosen), 1) + 5
+                            )
                         recent_actions.append(chosen)
                         prev_action = chosen
+                        prev_operation = operation
                         rec = {
                             "step": step,
                             "action": chosen,
@@ -477,6 +802,14 @@ class NavigatorAgent:
                     pass
                 if not stopped_reason:
                     stopped_reason = "MAX_DEPTH_EXHAUSTED"
+                if not headless and stopped_reason != "CANCELLED_BY_USER":
+                    await _update_showcase_hud(
+                        page,
+                        f"Finished: {stopped_reason}",
+                        f"Executed {sum(1 for t in trajectory if t.get('executed'))} action(s)",
+                        headless=headless,
+                    )
+                    await asyncio.sleep(1.5)
             finally:
                 await browser.close()
 

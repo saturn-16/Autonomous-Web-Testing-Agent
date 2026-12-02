@@ -40,6 +40,21 @@ class _SampleSite:
                     body = ("<!doctype html><html><head><title>Contact</title></head>"
                             "<body><h1>Contact Us</h1><p>Email: qa@sample.test</p>"
                             "<a href='/'>Home</a></body></html>")
+                elif self.path == "/login_loop":
+                    body = (
+                        "<!doctype html><html><head><title>Login</title></head>"
+                        "<body><h1>Sign In</h1>"
+                        "<input type='text' aria-label='Username' placeholder='Username'>"
+                        "<input type='password' aria-label='Password' placeholder='Password'>"
+                        "<div id='err' style='display:none'>"
+                        "<span>Username is required</span>"
+                        "<button type='button' id='dismiss' onclick=\""
+                        "document.getElementById('err').style.display='none'\">Dismiss error</button>"
+                        "</div>"
+                        "<button type='button' id='loginBtn' onclick=\""
+                        "document.getElementById('err').style.display='block'\">Login</button>"
+                        "</body></html>"
+                    )
                 else:
                     body = ("<!doctype html><html><head><title>Sample Portal</title></head>"
                             "<body><h1>Sample Portal</h1>"
@@ -189,13 +204,49 @@ class TestLiveLocalFourAgentPipeline(unittest.TestCase):
         self.assertTrue(by_lbl["Partner"]["external"])
         self.assertTrue(by_lbl["Delete Account"]["destructive_hint"])
 
+    def test_auditor_maps_stopped_needs_credentials_to_blocked(self):
+        auditor = AuditorAgent()
+        res = auditor.audit(
+            goal="Log in and buy item",
+            trajectory=[],
+            final_url="https://example.test/",
+            final_title="Login",
+            final_text="Username Password Login Username is required",
+            final_elements=["Username", "Password", "Login"],
+            stopped_reason="STOPPED_NEEDS_CREDENTIALS",
+        )
+        self.assertEqual(res["verdict"], "BLOCKED")
+        self.assertEqual(res["confidence"], 1.0)
+
+    def test_navigator_stops_login_oscillation_instead_of_looping(self):
+        nav = NavigatorAgent()
+        events = []
+        # Simulate LLM returning None (fallback) which would otherwise ping-pong
+        # Login -> Dismiss error -> Login for all max_steps.
+        with _SampleSite() as site:
+            with mock.patch.object(ae, "_invoke_llm_chat", side_effect=RuntimeError("offline")):
+                res = asyncio.run(
+                    nav.run(
+                        url=site.base_url + "/login_loop",
+                        goal="Open dashboard",
+                        max_steps=15,
+                        headless=True,
+                        safety_mode="auto",
+                        on_event=events.append,
+                    )
+                )
+        self.assertEqual(res["stopped_reason"], "STOPPED_NEEDS_CREDENTIALS")
+        self.assertLessEqual(len(res["trajectory"]), 6)
+        self.assertTrue(any(e.get("type") == "barrier" for e in events))
+
     def test_ui_server_serves_dashboard_and_status(self):
         srv = web_app.make_ui_server(port=0)
         thread = threading.Thread(target=srv.serve_forever, daemon=True)
         thread.start()
         try:
             base = f"http://127.0.0.1:{srv.server_address[1]}"
-            with urllib.request.urlopen(base + "/", timeout=5) as resp:
+            opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+            with opener.open(base + "/", timeout=5) as resp:
                 html = resp.read().decode("utf-8")
             self.assertEqual(resp.status, 200)
             self.assertIn("Autonomous Web Testing Agent", html)

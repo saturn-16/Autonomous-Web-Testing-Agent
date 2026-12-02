@@ -5205,6 +5205,14 @@ def _is_mock_callable(fn):
     return fn is not _ORIGINAL_OLLAMA_CHAT or mod.startswith("unittest.mock") or hasattr(fn, "assert_called")
 
 
+def _is_local_url(url):
+    from urllib.parse import urlparse
+    if not url:
+        return True
+    parsed = urlparse(url if "://" in url else "http://" + url)
+    return (parsed.hostname or "").lower() in ("127.0.0.1", "localhost", "::1", "")
+
+
 def _ollama_server_reachable(host=None, timeout=2.0):
     """Best-effort fast probe for a running local Ollama daemon."""
     import urllib.request
@@ -5213,7 +5221,12 @@ def _ollama_server_reachable(host=None, timeout=2.0):
         base = "http://" + base
     try:
         req = urllib.request.Request(f"{base}/api/tags", method="GET")
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
+        if _is_local_url(base):
+            opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+            resp = opener.open(req, timeout=timeout)
+        else:
+            resp = urllib.request.urlopen(req, timeout=timeout)
+        with resp:
             return 200 <= getattr(resp, "status", 0) < 300
     except Exception:
         return False
@@ -5262,7 +5275,12 @@ def _http_post_json(url, headers, payload, timeout=60):
     data = json.dumps(payload).encode("utf-8")
     req = urllib.request.Request(url, data=data, headers=headers, method="POST")
     try:
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
+        if _is_local_url(url):
+            opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+            ctx_resp = opener.open(req, timeout=timeout)
+        else:
+            ctx_resp = urllib.request.urlopen(req, timeout=timeout)
+        with ctx_resp as resp:
             return json.loads(resp.read().decode("utf-8"))
     except urllib.error.HTTPError as exc:
         body = ""
@@ -5280,7 +5298,11 @@ def _get_ollama_client(base_url=None):
     key = base_url or ""
     client = _OLLAMA_CLIENTS.get(key)
     if client is None:
-        client = ollama.Client(host=(base_url or None), timeout=60)
+        host = base_url or os.environ.get("OLLAMA_HOST") or "http://127.0.0.1:11434"
+        kwargs = {"host": host, "timeout": 120}
+        if _is_local_url(host):
+            kwargs["trust_env"] = False
+        client = ollama.Client(**kwargs)
         _OLLAMA_CLIENTS[key] = client
     return client
 
@@ -5299,7 +5321,7 @@ def _invoke_llm_chat(prompt, llm_config=None):
 
     provider, model, base_url = _resolve_llm_settings(cfg)
     if provider == "ollama":
-        response = _get_ollama_client(base_url).chat(model=model, messages=[{"role": "user", "content": prompt}], keep_alive="10m")
+        response = _get_ollama_client(base_url).chat(model=model, messages=[{"role": "user", "content": prompt}], keep_alive="10m", options={"num_ctx": 3072, "num_predict": 512, "temperature": 0.1})
         return response["message"]["content"].strip()
 
     if provider in ("openai", "openai_compatible", "groq"):

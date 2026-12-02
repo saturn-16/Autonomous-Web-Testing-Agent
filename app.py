@@ -91,11 +91,11 @@ _INDEX_HTML = r"""<!DOCTYPE html>
     <div class="row">
       <div>
         <label for="username">Username (optional)</label>
-        <input id="username" placeholder="standard_user">
+        <input id="username" placeholder="blank unless login required">
       </div>
       <div>
         <label for="password">Password (optional)</label>
-        <input id="password" type="password" placeholder="optional">
+        <input id="password" type="password" placeholder="blank unless required">
       </div>
     </div>
     <div class="row">
@@ -273,7 +273,13 @@ async function pollStatus() {
     } else if (evt.type === 'ai_decision') {
       renderButtons(lastElements, evt.chosen);
       const inp = evt.input_supplied ? ` | input=${esc(evt.input_supplied)}` : '';
-      appendFeed(`<span class="tag">navigator</span><b>Smart Choice:</b> ${esc(evt.chosen)}${inp}<br><small>Why: ${esc(evt.reasoning)}</small>`);
+      const modeLabel = evt.used_fallback ? 'Fallback Choice:' : 'Smart Choice:';
+      appendFeed(`<span class="tag">navigator</span><b>${modeLabel}</b> ${esc(evt.chosen)}${inp}<br><small>Why: ${esc(evt.reasoning)}</small>`);
+    } else if (evt.type === 'status') {
+      appendFeed(`<span class="tag">${esc(evt.agent || 'info')}</span>${esc(evt.message)}`);
+    } else if (evt.type === 'barrier' || evt.type === 'safety_stop') {
+      const msg = evt.reason || ('Halted cleanly at ' + (evt.action || evt.url || 'boundary'));
+      appendFeed(`<span class="tag" style="color:var(--warn)">stopped</span>${esc(msg)}`, 'verdict-BLOCKED');
     } else if (evt.type === 'reflection') {
       appendFeed(`<span class="tag">reflect</span>${esc(evt.note)}`, 'reflection');
     } else if (evt.type === 'audit_complete') {
