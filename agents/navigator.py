@@ -495,11 +495,11 @@ class NavigatorAgent:
                     # Stop cleanly on an unauthenticated login wall instead of spinning 50 steps
                     if (
                         not has_creds
-                        and step >= 3
+                        and step >= 4
                         and _has_password_form(records)
                         and (
                             oscillation_hits >= 2
-                            or (oscillation_hits >= 1 and login_error_seen)
+                            or (oscillation_hits >= 1 and login_error_seen and len(filled_controls) >= 2)
                         )
                     ):
                         stopped_reason = "STOPPED_NEEDS_CREDENTIALS"
@@ -805,9 +805,11 @@ class NavigatorAgent:
                     )
                     if ground_code == ae.GROUND_MISSING_INPUT or missing_empty_fill:
                         missing_input_retries += 1
-                        edge_weights[(node_hash, chosen)] = (
-                            edge_weights.get((node_hash, chosen), 1) + 10
-                        )
+                        bump = 10 if missing_input_retries >= 2 else 0
+                        if bump:
+                            edge_weights[(node_hash, chosen)] = (
+                                edge_weights.get((node_hash, chosen), 1) + bump
+                            )
                         note = (
                             f"Control '{chosen}' needs a non-empty value in "
                             f"action_inputs['{chosen}']. Look for test values in the page text or supply user-provided credentials."
