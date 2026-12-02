@@ -42,6 +42,15 @@ def _has_password_form(records):
     return False
 
 
+def _extract_login_error_line(text):
+    """Return the first line matching a login failure/error banner, if any."""
+    for line in str(text or "").splitlines():
+        clean = line.strip()
+        if clean and _LOGIN_ERROR_RE.search(clean):
+            return clean[:180]
+    return ""
+
+
 async def _update_showcase_hud(page, title, detail="", *, headless=True):
     """Render a non-intrusive floating status HUD in headed demo mode.
 
@@ -264,6 +273,7 @@ class NavigatorAgent:
         last_node_out = {}
         oscillation_hits = 0
         login_error_seen = False
+        last_login_error = ""
         missing_input_retries = 0
         filled_controls = set()
         ambiguous_labels = set()
@@ -463,6 +473,7 @@ class NavigatorAgent:
                     # Track whether a login error banner appeared at any step
                     if _LOGIN_ERROR_RE.search(ui_text or ""):
                         login_error_seen = True
+                        last_login_error = _extract_login_error_line(ui_text) or last_login_error
 
                     # Stop cleanly on an unauthenticated login wall instead of spinning 50 steps
                     if (
@@ -475,13 +486,14 @@ class NavigatorAgent:
                         )
                     ):
                         stopped_reason = "STOPPED_NEEDS_CREDENTIALS"
+                        err_detail = f' Site error: "{last_login_error}"' if last_login_error else ""
                         emit({
                             "type": "barrier",
                             "agent": "navigator",
                             "step": step,
                             "reason": (
-                                "Login form requires valid credentials (or input values) "
-                                "and is repeating the same error loop without advancing."
+                                "Login form requires valid credentials (enter them in the Launch Run form) "
+                                "and is repeating the same error loop without advancing." + err_detail
                             ),
                             "url": current_url,
                         })
@@ -556,6 +568,10 @@ class NavigatorAgent:
                     goal_with_context += (
                         '\nIMPORTANT: Whenever choosing a text/password input field, you MUST provide a concrete non-empty value in "action_inputs": {"<control>": "<value>"}.'
                     )
+                    if not has_creds and _has_password_form(records):
+                        goal_with_context += (
+                            "\nLOGIN NOTE: If test credentials appear in VISIBLE PAGE TEXT, copy both the username and password CHARACTER-FOR-CHARACTER VERBATIM from the page text (never substitute or guess)."
+                        )
                     if reflections:
                         goal_with_context += (
                             "\nSELF-REFLECTION FROM PREVIOUS ATTEMPTS: "
