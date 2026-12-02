@@ -58,6 +58,17 @@ class _SampleSite:
                         "\">Login</button>"
                         "</body></html>"
                     )
+                elif self.path == "/shop":
+                    body = (
+                        "<!doctype html><html><head><title>Shop</title></head>"
+                        "<body><h1>Inventory</h1>"
+                        "<button type='button'>Open Menu</button>"
+                        "<button type='button'>Logout</button>"
+                        "<button type='button'>Add to cart</button>"
+                        "<button type='button'>Add to cart</button>"
+                        "<a href='/contact'>View details for Bolt T-Shirt</a>"
+                        "</body></html>"
+                    )
                 else:
                     body = ("<!doctype html><html><head><title>Sample Portal</title></head>"
                             "<body><h1>Sample Portal</h1>"
@@ -428,6 +439,38 @@ class TestLiveLocalFourAgentPipeline(unittest.TestCase):
             finally:
                 srv.shutdown()
                 srv.server_close()
+
+    def test_navigator_prefers_goal_relevant_unique_item_over_menu_or_logout(self):
+        nav = NavigatorAgent()
+
+        def fake_llm(prompt, llm_config=None):
+            if "Quick completion check" in prompt:
+                return json.dumps({
+                    "goal_reached": "/contact" in prompt,
+                    "reason": "Reached details.",
+                })
+            # Simulate LLM returning ambiguous bare 'Add to cart' without backups
+            return json.dumps({
+                "best_choice": "Add to cart",
+                "ranked_backup": [],
+                "action_inputs": {},
+                "reasoning": "Add Bolt T-Shirt to cart.",
+                "safety_tags": {"Add to cart": 0},
+            })
+
+        with _SampleSite() as site:
+            with mock.patch.object(ae, "_invoke_llm_chat", side_effect=fake_llm):
+                res = asyncio.run(
+                    nav.run(
+                        url=site.base_url + "/shop",
+                        goal="Add Bolt T-Shirt to cart and checkout",
+                        max_steps=3,
+                        headless=True,
+                        safety_mode="auto",
+                    )
+                )
+        self.assertIn("/contact", res["final_url"])
+        self.assertEqual(res["trajectory"][0]["action"], "View details for Bolt T-Shirt")
 
 
 if __name__ == "__main__":

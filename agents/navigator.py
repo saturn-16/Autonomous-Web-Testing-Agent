@@ -238,8 +238,18 @@ class NavigatorAgent:
         executed = [t for t in trajectory if t.get("executed")]
         if not executed:
             return False, ""
+        goal_low = str(goal or "").lower()
+        actions_low = " ".join(str(t.get("action") or "").lower() for t in executed)
+        if ("checkout" in goal_low or "place order" in goal_low or "place the order" in goal_low):
+            if "checkout" not in actions_low and "checkout" not in str(url or "").lower():
+                return False, ""
+            if ("place order" in goal_low or "place the order" in goal_low) and not (
+                "finish" in actions_low or "complete" in str(url or "").lower()
+            ):
+                return False, ""
         prompt = (
-            "Quick completion check — did the last action(s) reach the goal?\n"
+            "Quick completion check — did the last action(s) reach EVERY part of the goal?\n"
+            "Do NOT return true if remaining goal steps (like Checkout, filling a form, or Finish) have not yet been executed.\n"
             f"GOAL: {goal}\n"
             f"SUBGOALS: {subgoals}\n"
             f"RECENT EXECUTED STEPS: {json.dumps(executed[-6:], default=str)}\n"
@@ -573,11 +583,20 @@ class NavigatorAgent:
                             + json.dumps(sorted(filled_controls))
                         )
                     goal_with_context += (
-                        '\nIMPORTANT: Whenever choosing a text/password input field, you MUST provide a concrete non-empty value in "action_inputs": {"<control>": "<value>"}.'
+                        '\nIMPORTANT: Whenever choosing a text/password input field, you MUST provide a concrete non-empty value in "action_inputs": {"<control>": "<value>"}. For non-sensitive QA/checkout form inputs (e.g. First Name, Last Name, Zip/Postal Code, Email), use safe dummy test values if none were specified in the goal.'
                     )
                     if not has_creds and _has_password_form(records):
                         goal_with_context += (
                             "\nLOGIN NOTE: If test credentials appear in VISIBLE PAGE TEXT, copy both the username and password CHARACTER-FOR-CHARACTER VERBATIM from the page text (never substitute or guess)."
+                        )
+                    ambig_now = [
+                        o for o in safe_options
+                        if obs.status_of(o) == ae.OBS_AMBIGUOUS or o in ambiguous_labels
+                    ]
+                    if ambig_now:
+                        goal_with_context += (
+                            f"\nAMBIGUOUS DUPLICATE LABELS (blocked — do NOT pick these): {json.dumps(ambig_now)}. "
+                            "Pick a UNIQUE control matching your goal (e.g. 'View details for <item>' or a specific named control)."
                         )
                     if reflections:
                         goal_with_context += (
@@ -613,31 +632,56 @@ class NavigatorAgent:
                         llm_config=self.llm_config,
                     )
 
-                    # Apply AI ranking + safety penalties + history costs
+                    # Apply AI ranking + safety penalties + goal-relevance tie-breakers + history costs
                     ai_tags = (decision or {}).get("safety_tags") or {}
                     ai_inputs = (decision or {}).get("action_inputs") or {}
-                    ranked = []
+                    raw_best = (decision or {}).get("best_choice")
+                    ai_ranked = []
                     if decision:
-                        if decision.get("best_choice") in safe_options:
-                            ranked.append(decision["best_choice"])
+                        if raw_best in safe_options:
+                            ai_ranked.append(raw_best)
                         backups = decision.get("ranked_backup") or []
                         if isinstance(backups, str):
                             backups = [backups]
                         for b in backups:
-                            if b in safe_options and b not in ranked:
-                                ranked.append(b)
-                    for opt in safe_options:
-                        if opt not in ranked:
-                            ranked.append(opt)
+                            if b in safe_options and b not in ai_ranked:
+                                ai_ranked.append(b)
+
+                    _stop_words = {
+                        "and", "the", "for", "with", "into", "from", "this", "that",
+                        "open", "click", "page", "item", "add", "verify", "then",
+                    }
+                    goal_tokens = {
+                        tok for tok in re.findall(r"[a-z0-9]{3,}", (goal or "").lower())
+                        if tok not in _stop_words
+                    }
 
                     def _score(opt):
-                        base = ranked.index(opt) + 1 if opt in ranked else 10
+                        # Preserve LLM rank for explicit AI choices (1..k); use flat baseline
+                        # for unranked DOM controls so unrelated index-0 items (e.g. Open Menu)
+                        # do not outrank goal-matching controls further down the page.
+                        if opt in ai_ranked:
+                            base = float(ai_ranked.index(opt) + 1)
+                        else:
+                            base = 20.0
+                            if opt.endswith("#2") or " #" in opt:
+                                base += 0.25
+                        opt_tokens = set(re.findall(r"[a-z0-9]{3,}", opt.lower()))
+                        overlap = len(goal_tokens & opt_tokens)
+                        if overlap and opt not in ai_ranked:
+                            base -= min(12.0, overlap * 3.5)
+
+                        rec = obs.record_for(opt)
                         m_tag = mech_tags.get(opt, 0)
                         a_tag = ai_tags.get(opt, 0) if isinstance(ai_tags, dict) else 0
                         if m_tag == ae.SAFETY_EXTERNAL_SITE:
-                            base += ae.COST_FOR_SAFETY_EXTERNAL
-                        elif a_tag == ae.SAFETY_DESTRUCTIVE and base > 1:
-                            base += ae.COST_FOR_SAFETY_DESTRUCTIVE
+                            base += 400
+                        elif _is_destructive_control(opt, rec, a_tag):
+                            # Avoid unprompted destructive/logout actions unless explicitly named in goal
+                            if not (opt_tokens & goal_tokens):
+                                base += 400
+                            elif a_tag == ae.SAFETY_DESTRUCTIVE and base > 1:
+                                base += ae.COST_FOR_SAFETY_DESTRUCTIVE
                         base += edge_weights.get((node_hash, opt), 0)
                         base += node_action_counts.get((node_hash, opt), 0) * 15
                         if opt in filled_controls:
@@ -667,11 +711,25 @@ class NavigatorAgent:
                         break
 
                     chosen = min(candidates, key=_score)
-                    used_fallback = not bool(decision and decision.get("reasoning"))
-                    reasoning = (
-                        (decision or {}).get("reasoning")
-                        or "Fallback heuristic (LLM did not return structured reasoning) — selected lowest-cost grounded control."
+                    overridden_ambiguous = bool(
+                        raw_best
+                        and raw_best != chosen
+                        and (
+                            raw_best in ambiguous_labels
+                            or obs.status_of(raw_best) in (ae.OBS_AMBIGUOUS, ae.OBS_HIDDEN, ae.OBS_OBSCURED)
+                        )
                     )
+                    used_fallback = (not bool(decision and decision.get("reasoning"))) or overridden_ambiguous
+                    if overridden_ambiguous:
+                        reasoning = (
+                            f"Skipped ambiguous duplicate '{raw_best}'; selected best goal-aligned "
+                            f"unambiguous control '{chosen}' instead."
+                        )
+                    else:
+                        reasoning = (
+                            (decision or {}).get("reasoning")
+                            or "Fallback heuristic (LLM did not return structured reasoning) — selected lowest-cost grounded control."
+                        )
 
                     emit({
                         "type": "ai_decision",
