@@ -13,6 +13,7 @@ At each step on a live Playwright Chromium page:
 from __future__ import annotations
 
 import asyncio
+import base64
 import json
 import re
 
@@ -94,8 +95,26 @@ async def _update_showcase_hud(page, title, detail="", *, headless=True):
         pass
 
 
-async def _hover_and_highlight_choice(page, locator, chosen, reasoning, *, headless=True):
-    """Visibly scroll to, outline, and hover over the agent's final chosen control."""
+async def _capture_live_frame(page, emit, url, caption, *, headless=True):
+    """Capture a live JPEG viewport snapshot for the Web UI viewer."""
+    if headless or emit is None:
+        return
+    try:
+        raw = await page.screenshot(type="jpeg", quality=75)
+        b64 = base64.b64encode(raw).decode("ascii")
+        emit({
+            "type": "browser_frame",
+            "agent": "navigator",
+            "url": url or getattr(page, "url", "") or "",
+            "caption": str(caption or ""),
+            "image": f"data:image/jpeg;base64,{b64}",
+        })
+    except Exception:
+        pass
+
+
+async def _hover_and_highlight_choice(page, locator, chosen, reasoning, *, headless=True, emit=None):
+    """Visibly scroll to, outline, render cursor pointer, and hover over the final chosen control."""
     if headless or locator is None:
         return
     try:
@@ -114,16 +133,35 @@ async def _hover_and_highlight_choice(page, locator, chosen, reasoning, *, headl
                 el.style.transition = 'outline 0.15s ease, box-shadow 0.15s ease';
                 el.style.outline = '3px solid #3fb950';
                 el.style.boxShadow = '0 0 0 4px rgba(63, 185, 80, 0.35), 0 0 18px rgba(88, 166, 255, 0.55)';
+                const rect = el.getBoundingClientRect();
+                let ptr = document.getElementById('__autonomous_qa_cursor__');
+                if (!ptr) {
+                    ptr = document.createElement('div');
+                    ptr.id = '__autonomous_qa_cursor__';
+                    ptr.setAttribute('aria-hidden', 'true');
+                    ptr.style.cssText = 'position:fixed;z-index:2147483647;pointer-events:none;transition:left 0.15s ease,top 0.15s ease;';
+                    ptr.innerHTML = '<svg width="24" height="24" viewBox="0 0 24 24" style="filter:drop-shadow(0 2px 4px rgba(0,0,0,0.65))"><path d="M4 2 L20 12 L13 14 L10 21 Z" fill="#22c55e" stroke="#ffffff" stroke-width="1.8"/></svg>';
+                    document.documentElement.appendChild(ptr);
+                }
+                ptr.style.left = Math.max(4, Math.round(rect.left + rect.width * 0.55)) + 'px';
+                ptr.style.top = Math.max(4, Math.round(rect.top + rect.height * 0.55)) + 'px';
             }"""
         )
         await locator.hover(timeout=2500)
+        await _capture_live_frame(
+            page,
+            emit,
+            getattr(page, "url", ""),
+            f"Hovering over smart choice: {chosen}",
+            headless=headless,
+        )
         await asyncio.sleep(0.55)
     except Exception:
         pass
 
 
-async def _clear_highlight_choice(locator, *, headless=True):
-    """Restore element styling after the visual hover & click."""
+async def _clear_highlight_choice(locator, page=None, *, headless=True):
+    """Restore element styling and remove the visual hover cursor."""
     if headless or locator is None:
         return
     try:
@@ -137,6 +175,8 @@ async def _clear_highlight_choice(locator, *, headless=True):
                     delete el.dataset.qaPrevShadow;
                     delete el.dataset.qaPrevTransition;
                 }
+                const ptr = document.getElementById('__autonomous_qa_cursor__');
+                if (ptr) ptr.remove();
             }"""
         )
     except Exception:
@@ -271,6 +311,10 @@ class NavigatorAgent:
                         f"Analyzing page controls for: {goal[:90]}",
                         headless=headless,
                     )
+                    await _capture_live_frame(
+                        page, emit, page.url,
+                        f"Opened {url}", headless=headless,
+                    )
 
                 creds = credentials if isinstance(credentials, dict) else {}
                 has_creds = bool(creds.get("username") and creds.get("password"))
@@ -294,6 +338,11 @@ class NavigatorAgent:
                                 await ae.safe_wait_for_load(page)
                                 emit({"type": "status", "agent": "navigator",
                                       "message": "Authenticated with configured credentials."})
+                                await _capture_live_frame(
+                                    page, emit, page.url,
+                                    "Authenticated & loaded dashboard",
+                                    headless=headless,
+                                )
                     except Exception:
                         pass
 
@@ -731,12 +780,20 @@ class NavigatorAgent:
                     )
                     try:
                         await _hover_and_highlight_choice(
-                            page, locator, chosen, reasoning, headless=headless
+                            page, locator, chosen, reasoning, headless=headless, emit=emit
                         )
                         try:
                             outcome = await ae.execute_action(page, locator, intent)
                         finally:
-                            await _clear_highlight_choice(locator, headless=headless)
+                            await _clear_highlight_choice(locator, page=page, headless=headless)
+                        await ae.safe_wait_for_load(page)
+                        await _capture_live_frame(
+                            page,
+                            emit,
+                            page.url,
+                            f"Executed {operation} on '{chosen}'",
+                            headless=headless,
+                        )
                         node_action_counts[(node_hash, chosen)] = (
                             node_action_counts.get((node_hash, chosen), 0) + 1
                         )
@@ -807,6 +864,13 @@ class NavigatorAgent:
                         page,
                         f"Finished: {stopped_reason}",
                         f"Executed {sum(1 for t in trajectory if t.get('executed'))} action(s)",
+                        headless=headless,
+                    )
+                    await _capture_live_frame(
+                        page,
+                        emit,
+                        final_url,
+                        f"Finished ({stopped_reason})",
                         headless=headless,
                     )
                     await asyncio.sleep(1.5)

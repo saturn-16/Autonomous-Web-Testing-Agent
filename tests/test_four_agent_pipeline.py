@@ -250,9 +250,37 @@ class TestLiveLocalFourAgentPipeline(unittest.TestCase):
                 html = resp.read().decode("utf-8")
             self.assertEqual(resp.status, 200)
             self.assertIn("Autonomous Web Testing Agent", html)
+            self.assertIn("liveScreen", html)
         finally:
             srv.shutdown()
             srv.server_close()
+
+    def test_run_store_tracks_latest_browser_frame_without_event_bloat(self):
+        store = web_app._RunStore()
+        rid = "testframe1"
+        store.runs[rid] = {
+            "id": rid,
+            "events": [],
+            "latest_frame": None,
+            "frame_seq": 0,
+            "done": False,
+            "cancelled": False,
+            "pending_confirm": None,
+            "confirm_event": None,
+            "confirm_answer": False,
+            "summary": None,
+        }
+        store._emit(rid, {"type": "status", "message": "Opening..."})
+        store._emit(rid, {
+            "type": "browser_frame",
+            "url": "https://example.test/",
+            "caption": "Hovering Login",
+            "image": "data:image/jpeg;base64,ZmFrZQ==",
+        })
+        st = store.status(rid, since=0)
+        self.assertEqual(len(st["events"]), 1)
+        self.assertEqual(st["frame_seq"], 1)
+        self.assertEqual(st["frame"]["caption"], "Hovering Login")
 
 
 if __name__ == "__main__":

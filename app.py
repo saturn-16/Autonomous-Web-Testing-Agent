@@ -37,8 +37,14 @@ _INDEX_HTML = r"""<!DOCTYPE html>
   header { padding: 14px 22px; border-bottom: 1px solid var(--border); display: flex; justify-content: space-between; align-items: center; background: var(--panel); }
   header h1 { margin: 0; font-size: 17px; font-weight: 650; }
   header span { font-size: 12px; color: var(--muted); }
-  main { max-width: 1200px; margin: 0 auto; padding: 18px; display: grid; grid-template-columns: 360px 1fr; gap: 16px; }
-  @media (max-width: 900px) { main { grid-template-columns: 1fr; } }
+  main { max-width: 1500px; margin: 0 auto; padding: 16px; display: grid; grid-template-columns: 330px 1fr; gap: 16px; }
+  .dash-grid { display: grid; grid-template-columns: 1.15fr 1fr; gap: 14px; align-items: start; }
+  @media (max-width: 1120px) { main, .dash-grid { grid-template-columns: 1fr; } }
+  .browser-box { background: #0b1015; border: 1px solid var(--border); border-radius: 8px; overflow: hidden; }
+  .url-bar { padding: 7px 10px; border-bottom: 1px solid var(--border); font-size: 12px; color: var(--muted); display: flex; justify-content: space-between; gap: 8px; background: #10171f; }
+  .url-bar span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .viewport { width: 100%; aspect-ratio: 16 / 9; display: flex; align-items: center; justify-content: center; background: #070a0e; color: var(--muted); font-size: 13px; text-align: center; padding: 12px; }
+  .viewport img { width: 100%; height: 100%; object-fit: contain; display: none; }
   .card { background: var(--panel); border: 1px solid var(--border); border-radius: 10px; padding: 16px; }
   .card h2 { margin: 0 0 12px; font-size: 14px; text-transform: uppercase; letter-spacing: .05em; color: var(--muted); }
   label { display: block; font-size: 12px; color: var(--muted); margin: 10px 0 4px; }
@@ -156,15 +162,32 @@ _INDEX_HTML = r"""<!DOCTYPE html>
       <div id="buttons" style="min-height:44px; color:var(--muted); font-size:13px;">Start a run to see every clickable button/control analyzed live.</div>
     </div>
 
-    <div class="card">
-      <h2>Live Agent Reasoning &amp; Verification</h2>
-      <div id="feed" class="feed"></div>
+    <div class="dash-grid">
+      <div class="card">
+        <h2>Live Website View</h2>
+        <div class="browser-box">
+          <div class="url-bar">
+            <span id="liveUrl">Waiting to open website...</span>
+            <span id="liveCaption" style="color:var(--accent); font-weight:600;">Idle</span>
+          </div>
+          <div class="viewport">
+            <span id="livePlaceholder">Click <b>Start Autonomous Test</b> to see the live webpage open here with cursor hover &amp; green target highlights in real time.<br><small>(Tip: run <code>launch_agent.bat</code> from your desktop to also pop out the standalone Chromium window.)</small></span>
+            <img id="liveScreen" alt="Live Browser View">
+          </div>
+        </div>
+      </div>
+
+      <div class="card">
+        <h2>Live Agent Reasoning &amp; Verification</h2>
+        <div id="feed" class="feed"></div>
+      </div>
     </div>
   </section>
 </main>
 <script>
 let currentRunId = null;
 let lastIndex = 0;
+let lastFrameSeq = 0;
 let pollTimer = null;
 
 function esc(s) {
@@ -213,7 +236,13 @@ let lastElements = [];
 async function startRun() {
   document.getElementById('feed').innerHTML = '';
   document.getElementById('buttons').innerHTML = 'Exploring...';
+  document.getElementById('liveScreen').style.display = 'none';
+  document.getElementById('liveScreen').removeAttribute('src');
+  document.getElementById('livePlaceholder').style.display = 'block';
+  document.getElementById('liveUrl').textContent = document.getElementById('url').value.trim();
+  document.getElementById('liveCaption').textContent = 'Launching browser...';
   lastIndex = 0;
+  lastFrameSeq = 0;
   lastElements = [];
   const body = {
     url: document.getElementById('url').value.trim(),
@@ -234,7 +263,7 @@ async function startRun() {
   const data = await res.json();
   currentRunId = data.run_id;
   if (pollTimer) clearInterval(pollTimer);
-  pollTimer = setInterval(pollStatus, 600);
+  pollTimer = setInterval(pollStatus, 400);
 }
 
 async function stopRun() {
@@ -258,6 +287,15 @@ async function pollStatus() {
   const res = await fetch(`/api/status?run_id=${encodeURIComponent(currentRunId)}&since=${lastIndex}`);
   const data = await res.json();
   lastIndex = data.next_index || lastIndex;
+  if (data.frame_seq && data.frame_seq > lastFrameSeq && data.frame && data.frame.image) {
+    lastFrameSeq = data.frame_seq;
+    const img = document.getElementById('liveScreen');
+    img.src = data.frame.image;
+    img.style.display = 'block';
+    document.getElementById('livePlaceholder').style.display = 'none';
+    if (data.frame.url) document.getElementById('liveUrl').textContent = data.frame.url;
+    if (data.frame.caption) document.getElementById('liveCaption').textContent = data.frame.caption;
+  }
   for (const evt of (data.events || [])) {
     if (evt.type === 'stage') {
       setStage(evt.agent);
@@ -320,6 +358,8 @@ class _RunStore:
         state = {
             "id": run_id,
             "events": [],
+            "latest_frame": None,
+            "frame_seq": 0,
             "done": False,
             "cancelled": False,
             "pending_confirm": None,
@@ -339,7 +379,11 @@ class _RunStore:
         with self._lock:
             st = self.runs.get(run_id)
             if st is not None:
-                st["events"].append(evt)
+                if isinstance(evt, dict) and evt.get("type") == "browser_frame":
+                    st["latest_frame"] = evt
+                    st["frame_seq"] += 1
+                else:
+                    st["events"].append(evt)
 
     def _worker(self, run_id, params):
         loop = asyncio.new_event_loop()
@@ -406,6 +450,8 @@ class _RunStore:
             return {
                 "events": events,
                 "next_index": since + len(events),
+                "frame": st["latest_frame"],
+                "frame_seq": st["frame_seq"],
                 "done": st["done"],
                 "pending_confirm": st["pending_confirm"],
                 "summary": st["summary"],
