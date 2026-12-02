@@ -887,6 +887,11 @@ class NavigatorAgent:
                             filled_controls.add(chosen)
                             missing_input_retries = 0
                             login_error_seen = False
+                            oscillation_hits = 0
+                            transition_counts.clear()
+                            for ek in list(edge_weights):
+                                if edge_weights[ek] < 999:
+                                    edge_weights[ek] = min(edge_weights[ek], 5)
                             edge_weights[(node_hash, chosen)] = (
                                 edge_weights.get((node_hash, chosen), 1) + 25
                             )
