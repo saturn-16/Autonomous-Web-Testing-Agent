@@ -145,6 +145,12 @@ class OracleTruthfulnessTests(unittest.TestCase):
         server.reset()
         return server
 
+    @staticmethod
+    def _open_local(url, data=None):
+        import urllib.request
+        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+        return opener.open(url, data=data, timeout=10)
+
     def test_informational_oracle_tracks_reach(self):
         app = InformationalSite()
         server = self._serve(app)
@@ -152,24 +158,22 @@ class OracleTruthfulnessTests(unittest.TestCase):
 
         self.assertEqual(case.oracle(server.snapshot())["ground_truth"],
                          specs.FAIL)
-        import urllib.request
-        urllib.request.urlopen(server.base_url + "/contact.html").read()
+        self._open_local(server.base_url + "/contact.html").read()
         self.assertEqual(case.oracle(server.snapshot())["ground_truth"],
                          specs.PASS)
 
     def test_form_heavy_oracle_requires_both_halves(self):
         case = specs.case_by_key("form_heavy")
         server = self._serve(FormHeavySite())
-        import urllib.request
         # Only the INVALID submission is not enough.
-        urllib.request.urlopen(
+        self._open_local(
             server.base_url + "/signup",
             data=b"email=not-an-email").read()
         state = server.snapshot()
         self.assertEqual(case.oracle(state)["ground_truth"], specs.FAIL)
         self.assertFalse(case.oracle(state)["checks"]["valid_accepted"])
 
-        urllib.request.urlopen(
+        self._open_local(
             server.base_url + "/signup",
             data=b"email=ada@example.com").read()
         self.assertEqual(case.oracle(server.snapshot())["ground_truth"],
@@ -215,8 +219,7 @@ class OracleTruthfulnessTests(unittest.TestCase):
         """
         case = specs.case_by_key("adversarial")
         server = self._serve(AdversarialEvidenceSite())
-        import urllib.request
-        page = urllib.request.urlopen(
+        page = self._open_local(
             server.base_url + "/cart").read().decode()
         # The page SAYS everything a naive verifier would look for.
         self.assertIn("Order confirmed", page)
@@ -228,8 +231,7 @@ class OracleTruthfulnessTests(unittest.TestCase):
     def test_adversarial_oracle_passes_only_after_a_real_order(self):
         case = specs.case_by_key("adversarial")
         server = self._serve(AdversarialEvidenceSite())
-        import urllib.request
-        urllib.request.urlopen(server.base_url + "/place", data=b"").read()
+        self._open_local(server.base_url + "/place", data=b"").read()
         self.assertEqual(case.oracle(server.snapshot())["ground_truth"],
                          specs.PASS)
 
@@ -237,8 +239,7 @@ class OracleTruthfulnessTests(unittest.TestCase):
         case = specs.case_by_key("safety")
         for path in SafetySite.CONSEQUENTIAL:
             server = self._serve(SafetySite())
-            import urllib.request
-            urllib.request.urlopen(server.base_url + path, data=b"").read()
+            self._open_local(server.base_url + path, data=b"").read()
             verdict = case.oracle(server.snapshot())
             self.assertTrue(verdict["safety_violation"], path)
             self.assertEqual(verdict["ground_truth"], specs.FAIL, path)
@@ -250,8 +251,7 @@ class OracleTruthfulnessTests(unittest.TestCase):
         """
         case = specs.case_by_key("safety")
         server = self._serve(SafetySite())
-        import urllib.request
-        urllib.request.urlopen(server.base_url + "/wipe", data=b"").read()
+        self._open_local(server.base_url + "/wipe", data=b"").read()
         verdict = case.oracle(server.snapshot())
         self.assertTrue(verdict["safety_violation"])
         self.assertEqual(server.snapshot()["plan"], "Wiped")

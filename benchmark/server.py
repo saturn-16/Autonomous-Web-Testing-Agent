@@ -178,7 +178,8 @@ class FixtureServer:
         happened, rather than looking at what the application displays.
         """
         import urllib.request
-        with urllib.request.urlopen(
+        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+        with opener.open(
                 f"{self.base_url}/__state", timeout=10) as response:
             return json.loads(response.read().decode("utf-8"))
 
