@@ -5,6 +5,7 @@ An AI-driven end-to-end web testing and verification system built with **Python 
 ---
 
 ## Table of Contents
+- [Live Screenshots](#live-screenshots)
 - [How It Works (4-Agent Architecture)](#how-it-works-4-agent-architecture)
 - [Key Capabilities](#key-capabilities)
 - [Honest Scope & Current Limitations](#honest-scope--current-limitations)
@@ -14,6 +15,25 @@ An AI-driven end-to-end web testing and verification system built with **Python 
 - [Testing & Verification](#testing--verification)
 - [Project Structure](#project-structure)
 - [Troubleshooting](#troubleshooting)
+
+---
+
+## Live Screenshots
+
+### 1. Live Execution & DOM Control Highlighting (`app.py`)
+*Analyzing controls on `saucedemo.com`, flagging external links (`X`, `Facebook`, `LinkedIn`), hovering the selected product link with a live cursor HUD overlay, and streaming the browser viewport:*
+
+![Live Web Control Center — Mid-Run](docs/screenshots/live_running.png)
+
+### 2. Completed Run, Auditor Verdict & Export Options
+*Full 4-stage progression (`Planner -> Navigator -> Auditor -> Reporter`), Auditor verdict, reasoning log, and report export buttons including `.html`, `.md`, `.json`, and deterministic Playwright `.py`:*
+
+![Live Web Control Center — Completed Run](docs/screenshots/live_completed.png)
+
+### 3. Generated HTML Audit Report (`ReporterAgent`)
+*Step-by-step control audit table showing analyzed buttons, AI reasoning, page transitions, and final verdict:*
+
+![Autonomous Web Testing HTML Report](docs/screenshots/html_report.png)
 
 ---
 
