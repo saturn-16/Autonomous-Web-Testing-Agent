@@ -10,6 +10,8 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import base64
+import hmac
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import os
@@ -18,12 +20,22 @@ import threading
 import uuid
 import webbrowser
 
+
+def _is_headless_environment() -> bool:
+    """Return True when running in a headless container/server without a GUI display."""
+    if os.environ.get("FORCE_HEADLESS", "").strip().lower() in ("1", "true", "yes"):
+        return True
+    if sys.platform.startswith("linux") and not os.environ.get("DISPLAY") and not os.environ.get("WAYLAND_DISPLAY"):
+        return True
+    return False
+
 from agents import run_autonomous_qa
 from agents.reporter import (
     ReporterAgent,
     _merge_step_records,
     render_html_report,
     render_markdown_report,
+    render_playwright_test,
 )
 
 
@@ -196,6 +208,7 @@ _INDEX_HTML = r"""<!DOCTYPE html>
           <a id="repHtml" class="report-btn" target="_blank" href="#">View Full Report</a>
           <a id="repMd" class="report-btn sec" href="#">Download .md</a>
           <a id="repJson" class="report-btn sec" href="#">Download .json</a>
+          <a id="repPy" class="report-btn sec" href="#">Export Playwright .py</a>
         </div>
         <div style="margin-top:12px;">
           <h2 style="margin-bottom:6px;">Saved Reports</h2>
@@ -374,6 +387,7 @@ function showReportBar(runId) {
   document.getElementById('repHtml').href = `/api/report?run_id=${encodeURIComponent(runId)}&format=html`;
   document.getElementById('repMd').href = `/api/report?run_id=${encodeURIComponent(runId)}&format=md&download=1`;
   document.getElementById('repJson').href = `/api/report?run_id=${encodeURIComponent(runId)}&format=json&download=1`;
+  document.getElementById('repPy').href = `/api/report?run_id=${encodeURIComponent(runId)}&format=py&download=1`;
   bar.style.display = 'flex';
 }
 
@@ -478,7 +492,7 @@ class _RunStore:
                     url=params["url"],
                     goal=params.get("goal", ""),
                     max_steps=int(params.get("max_steps") or 15),
-                    headless=bool(params.get("headless", False)),
+                    headless=True if _is_headless_environment() else bool(params.get("headless", False)),
                     safety_mode=params.get("safety_mode") or "interactive",
                     credentials=creds or None,
                     llm_config=llm_cfg or None,
@@ -574,7 +588,7 @@ class _RunStore:
         clean_id = _re.sub(r"[^A-Za-z0-9_-]", "", str(run_id or ""))
         if not clean_id:
             return None
-        fmt = fmt if fmt in ("html", "md", "json") else "html"
+        fmt = fmt if fmt in ("html", "md", "json", "py") else "html"
         with self._lock:
             st = self.runs.get(clean_id)
             if st and st.get("summary"):
@@ -584,12 +598,15 @@ class _RunStore:
                     return render_html_report(summary, events, run_id=clean_id)
                 if fmt == "md":
                     return render_markdown_report(summary, events, run_id=clean_id)
+                if fmt == "py":
+                    return render_playwright_test(summary, events, run_id=clean_id)
                 return json.dumps({
                     **summary,
                     "run_id": clean_id,
                     "detailed_steps": _merge_step_records(summary, events),
                 }, indent=2, default=str)
-        path = os.path.join(self.report_dir, f"{clean_id}_report.{fmt}")
+        fname = f"{clean_id}_playwright_test.py" if fmt == "py" else f"{clean_id}_report.{fmt}"
+        path = os.path.join(self.report_dir, fname)
         if os.path.isfile(path):
             with open(path, "r", encoding="utf-8") as fh:
                 return fh.read()
@@ -622,11 +639,45 @@ def make_ui_server(host="127.0.0.1", port=8765, store=None):
             self.end_headers()
             self.wfile.write(raw)
 
+        def _check_auth(self):
+            expected_pass = os.environ.get("UI_ACCESS_PASSWORD") or ""
+            if not expected_pass:
+                return True
+            expected_user = os.environ.get("UI_ACCESS_USER") or "admin"
+            hdr = self.headers.get("Authorization") or ""
+            if hdr.startswith("Basic "):
+                try:
+                    decoded = base64.b64decode(hdr[6:].strip()).decode("utf-8")
+                    user, _, pwd = decoded.partition(":")
+                    if hmac.compare_digest(user, expected_user) and hmac.compare_digest(pwd, expected_pass):
+                        return True
+                except Exception:
+                    pass
+            body = b"Authentication required"
+            self.send_response(401)
+            self.send_header("WWW-Authenticate", 'Basic realm="Autonomous Web Testing Agent"')
+            self.send_header("Content-Type", "text/plain; charset=utf-8")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+            return False
+
         def do_GET(self):
             from urllib.parse import parse_qs, urlparse
             parsed = urlparse(self.path)
+            if parsed.path == "/health":
+                self._send(json.dumps({"ok": True}))
+                return
+            if not self._check_auth():
+                return
             if parsed.path in ("/", "/index.html"):
-                self._send(_INDEX_HTML, content_type="text/html; charset=utf-8")
+                html = _INDEX_HTML
+                if _is_headless_environment():
+                    html = html.replace(
+                        '<label class="check"><input id="headed" type="checkbox" checked> Show live Chromium browser window</label>',
+                        '<label class="check" title="Server runs headless; live frames stream below"><input id="headed" type="checkbox" disabled> Headless Chromium (cloud mode &mdash; live view streams below)</label>',
+                    )
+                self._send(html, content_type="text/html; charset=utf-8")
                 return
             if parsed.path == "/api/runs":
                 self._send(json.dumps({"runs": store.list_runs()}, default=str))
@@ -644,8 +695,10 @@ def make_ui_server(host="127.0.0.1", port=8765, store=None):
                     "html": "text/html; charset=utf-8",
                     "md": "text/markdown; charset=utf-8",
                     "json": "application/json; charset=utf-8",
+                    "py": "text/x-python; charset=utf-8",
                 }.get(fmt, "text/plain; charset=utf-8")
-                disp = f'attachment; filename="qa-report-{run_id}.{fmt}"' if download else None
+                dl_name = f"test_{run_id}.py" if fmt == "py" else f"qa-report-{run_id}.{fmt}"
+                disp = f'attachment; filename="{dl_name}"' if download else None
                 self._send(content, content_type=ctype, disposition=disp)
                 return
             if parsed.path == "/api/status":
@@ -661,6 +714,8 @@ def make_ui_server(host="127.0.0.1", port=8765, store=None):
             self._send(json.dumps({"error": "not found"}), status=404)
 
         def do_POST(self):
+            if not self._check_auth():
+                return
             length = int(self.headers.get("Content-Length") or 0)
             body = json.loads(self.rfile.read(length).decode("utf-8")) if length else {}
             if self.path == "/api/start":
@@ -731,7 +786,10 @@ def main(argv=None):
     parser.add_argument("--username", default=None)
     parser.add_argument("--password", default=None)
     parser.add_argument("--ui", action="store_true", help="Force Live Web UI")
-    parser.add_argument("--port", type=int, default=8765)
+    parser.add_argument("--host", default=os.environ.get("HOST", "127.0.0.1"),
+                        help="Bind host for Live Web UI (default: 127.0.0.1, or HOST env)")
+    parser.add_argument("--port", type=int, default=int(os.environ.get("PORT", "8765")),
+                        help="Bind port for Live Web UI (default: 8765, or PORT env)")
     parser.add_argument("--report-dir", default="reports", help="Directory to save JSON/MD/HTML run reports")
     args = parser.parse_args(argv)
 
@@ -769,13 +827,15 @@ def main(argv=None):
         print(f"[REPORT] HTML={saved['html']} | MD={saved['md']} | JSON={saved['json']}", flush=True)
         return 0 if summary["verdict"] in ("PASS", "BLOCKED") else 1
 
-    srv = make_ui_server(port=args.port, store=_RunStore(report_dir=args.report_dir))
-    url = f"http://127.0.0.1:{srv.server_address[1]}/"
-    print(f"[UI] Autonomous Web Testing Agent running at {url}", flush=True)
-    try:
-        webbrowser.open(url)
-    except Exception:
-        pass
+    srv = make_ui_server(host=args.host, port=args.port, store=_RunStore(report_dir=args.report_dir))
+    display_host = "127.0.0.1" if args.host == "0.0.0.0" else args.host
+    url = f"http://{display_host}:{srv.server_address[1]}/"
+    print(f"[UI] Autonomous Web Testing Agent listening on http://{args.host}:{srv.server_address[1]}/", flush=True)
+    if args.host in ("127.0.0.1", "localhost") and not _is_headless_environment():
+        try:
+            webbrowser.open(url)
+        except Exception:
+            pass
     try:
         srv.serve_forever()
     except KeyboardInterrupt:

@@ -1,0 +1,26 @@
+# Python & local environments
+venv311/
+.venv/
+__pycache__/
+*.pyc
+*.pyo
+.git/
+.gitignore
+
+# Runtime artifacts & caches
+reports/
+recon_memory/
+scan_report_*.md
+recon_report_*.md
+
+# Dev, tests, presentations & probes (not needed in production container)
+tests/
+benchmark/
+fixtures/
+*.pptx
+*BACKUP*
+recon_ab_probe.py
+shadow_probe.py
+netcheck.py
+playwright_check.py
+launch_agent.bat

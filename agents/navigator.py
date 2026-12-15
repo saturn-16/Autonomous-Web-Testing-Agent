@@ -15,7 +15,9 @@ from __future__ import annotations
 import asyncio
 import base64
 import json
+import os
 import re
+from urllib.parse import urlparse
 
 from playwright.async_api import async_playwright
 
@@ -209,6 +211,128 @@ def _is_destructive_control(label, record, ai_safety_tag):
     return any(term in low for term in destructive_terms)
 
 
+def _origin_of(url):
+    """Return (scheme, netloc) for http/https URLs, else None."""
+    try:
+        parsed = urlparse(str(url or ""))
+        if parsed.scheme in ("http", "https") and parsed.netloc:
+            return (parsed.scheme.lower(), parsed.netloc.lower())
+    except Exception:
+        pass
+    return None
+
+
+def _is_protected_overlay(obs):
+    """Return True if an active modal/overlay looks like confirmation/consent that must not be auto-dismissed."""
+    occluded = (obs.discovery or {}).get("occluded") or {}
+    if not occluded:
+        return False
+    protected_re = re.compile(
+        r"(confirm|confirmation|consent|terms|privacy|cannot be dismissed|must not|"
+        r"protected|delete|irreversible|security check|verify|payment)",
+        re.IGNORECASE,
+    )
+    for blocker_desc in occluded.values():
+        if protected_re.search(str(blocker_desc or "")):
+            return True
+    return False
+
+
+def prune_candidate_options(
+    safe_options,
+    obs,
+    *,
+    goal="",
+    goal_tokens=None,
+    item_tokens=None,
+    has_named_item_match=False,
+    on_cart_page=False,
+    on_checkout_page=False,
+    item_added_to_cart=False,
+    wants_multiple_items=False,
+    filled_controls=None,
+    ambiguous_labels=None,
+    mech_tags=None,
+    max_candidates=12,
+):
+    """Reduce large option inventories down to the highest-signal candidates for small local LLMs."""
+    safe_list = list(safe_options or [])
+    if len(safe_list) <= max_candidates:
+        return safe_list
+
+    goal_tokens = set(goal_tokens or ())
+    item_tokens = set(item_tokens or ())
+    filled_controls = set(filled_controls or ())
+    ambiguous_labels = set(ambiguous_labels or ())
+    mech_tags = dict(mech_tags or {})
+    low_goal = str(goal or "").lower()
+
+    def _candidate_rank(opt):
+        low_opt = opt.lower()
+        opt_tokens = set(re.findall(r"[a-z0-9]{3,}", low_opt))
+        score = 0.0
+        if obs is not None and (
+            opt in ambiguous_labels
+            or obs.status_of(opt) in (ae.OBS_AMBIGUOUS, ae.OBS_HIDDEN, ae.OBS_OBSCURED)
+        ):
+            score += 500.0
+        if mech_tags.get(opt) == ae.SAFETY_EXTERNAL_SITE:
+            score += 400.0
+        rec = obs.record_for(opt) if obs is not None else None
+        if _is_destructive_control(opt, rec, mech_tags.get(opt, 0)):
+            dest_wanted = any(k in low_goal and k in low_opt for k in ("checkout", "place order", "complete", "delete", "logout"))
+            if not dest_wanted:
+                score += 350.0
+        overlap = len(goal_tokens & opt_tokens)
+        score -= min(24.0, overlap * 6.0)
+        if has_named_item_match and not (item_tokens & opt_tokens) and re.match(r"^(add to cart|add to bag|add|select|buy)\s+#\d+$", low_opt):
+            score += 60.0
+        if item_added_to_cart and not wants_multiple_items and re.match(r"^(add to cart|add to bag|add to basket|remove)\b", low_opt):
+            score += 120.0
+        if on_cart_page and "checkout" in low_opt:
+            score -= 15.0
+        if on_checkout_page and (
+            ae.operation_for_record(rec) in ae._INPUT_OPERATIONS
+            and opt not in filled_controls
+            or low_opt in ("continue", "finish", "place order", "complete")
+        ):
+            score -= 15.0
+        if opt in filled_controls:
+            score += 40.0
+        if ae.operation_for_record(rec) in ae._INPUT_OPERATIONS and opt not in filled_controls:
+            score -= 5.0
+        if any(k in low_opt for k in ("cart", "login", "submit", "search", "dismiss")):
+            score -= 4.0
+        return score
+
+    ranked = sorted(range(len(safe_list)), key=lambda i: (_candidate_rank(safe_list[i]), i))
+    keep_indices = sorted(ranked[:max_candidates])
+    return [safe_list[i] for i in keep_indices]
+
+
+def _build_ref_map(options):
+    """Map compact stable IDs (@e1, @e2, ...) to option strings."""
+    return {f"@e{i}": opt for i, opt in enumerate(options or [], start=1)}
+
+
+def _build_llm_observation(obs, pruned_options, all_safe_options):
+    """Create a shallow observation view capped to pruned candidates without mutating obs."""
+    if obs is None or len(pruned_options) >= len(all_safe_options):
+        return obs
+    keep = set(pruned_options)
+    disc = dict(obs.discovery or {})
+    disc["options"] = list(pruned_options)
+    disc["by_option"] = {k: v for k, v in (disc.get("by_option") or {}).items() if k in keep}
+    disc["option_index"] = {k: v for k, v in (disc.get("option_index") or {}).items() if k in keep}
+    disc["element_overflow"] = int(disc.get("element_overflow") or 0) + max(0, len(all_safe_options) - len(pruned_options))
+    return ae.PageObservation(
+        url=obs.url,
+        title=obs.title,
+        discovery=disc,
+        page_text=obs.page_text,
+    )
+
+
 class NavigatorAgent:
     """Drives the live browser, analyzes every clickable button, and reflects."""
 
@@ -271,7 +395,8 @@ class NavigatorAgent:
     async def run(self, *, url, goal, subgoals=None, max_steps=15,
                   headless=False, safety_mode="interactive",
                   credentials=None, on_event=None, on_confirm=None,
-                  memory_hints=None, cancel_check=None):
+                  memory_hints=None, cancel_check=None,
+                  block_external_navigations=True):
         """Run the perceive -> analyze buttons -> decide -> act -> reflect loop."""
         subgoals = list(subgoals or [goal])
         emit = on_event or (lambda evt: None)
@@ -312,14 +437,45 @@ class NavigatorAgent:
         policy_mode = "confirm" if safety_mode == "confirm" else "allow"
         safety_policy = ae.SafetyPolicy(mode=policy_mode)
 
+        launch_args = ["--disable-blink-features=AutomationControlled"]
+        if os.path.exists("/.dockerenv") or os.environ.get("FORCE_HEADLESS", "").strip().lower() in ("1", "true", "yes"):
+            launch_args.extend(["--no-sandbox", "--disable-dev-shm-usage", "--disable-gpu"])
+
         async with async_playwright() as p:
             browser = await p.chromium.launch(
                 headless=headless,
-                args=["--disable-blink-features=AutomationControlled"],
+                args=launch_args,
             )
             context = await browser.new_context(viewport={"width": 1280, "height": 720})
             page = await context.new_page()
-            page.on("dialog", lambda d: ae.asyncio.ensure_future(d.dismiss()))
+            dialog_events = []
+            blocked_external_navigations = []
+            allowed_origin = _origin_of(url)
+
+            def _on_dialog(dialog):
+                dialog_events.append({
+                    "type": getattr(dialog, "type", "dialog"),
+                    "message": getattr(dialog, "message", ""),
+                })
+                ae.asyncio.ensure_future(dialog.dismiss())
+
+            page.on("dialog", _on_dialog)
+
+            if block_external_navigations and allowed_origin is not None:
+                async def _origin_route_guard(route):
+                    req = route.request
+                    try:
+                        if req.is_navigation_request() and req.frame == page.main_frame:
+                            req_origin = _origin_of(req.url)
+                            if req_origin is not None and req_origin != allowed_origin:
+                                blocked_external_navigations.append(req.url)
+                                await route.abort("blockedbyclient")
+                                return
+                    except Exception:
+                        pass
+                    await route.continue_()
+
+                await context.route("**/*", _origin_route_guard)
 
             try:
                 emit({"type": "status", "agent": "navigator",
@@ -397,6 +553,43 @@ class NavigatorAgent:
                     discovery = await ae.extract_page_elements(
                         page, DEFAULT_SELECTORS, ae.ENABLE_MECHANICAL_EXTERNAL_DETECTION
                     )
+                    frame_by_option = {}
+                    cross_origin_iframe_detected = False
+                    # Merge interactive controls from accessible same-origin child iframes
+                    for cf in page.frames[1:]:
+                        try:
+                            cf_origin = _origin_of(cf.url)
+                            page_origin = _origin_of(current_url)
+                            if page_origin and cf_origin and cf_origin != page_origin:
+                                cross_origin_iframe_detected = True
+                                continue
+                            cf_disc = await ae.extract_page_elements(
+                                cf, DEFAULT_SELECTORS, ae.ENABLE_MECHANICAL_EXTERNAL_DETECTION
+                            )
+                            if cf_disc.get("options"):
+                                existing_opts = set(discovery["options"])
+                                for opt in cf_disc["options"]:
+                                    out_opt = opt if opt not in existing_opts else f"{opt} [frame]"
+                                    existing_opts.add(out_opt)
+                                    discovery["options"].append(out_opt)
+                                    discovery["labels"].append(out_opt)
+                                    discovery["by_option"][out_opt] = cf_disc["by_option"][opt]
+                                    discovery["by_label"][out_opt] = cf_disc["by_option"][opt]
+                                    discovery["option_index"][out_opt] = (out_opt, 0)
+                                    discovery["hints"][out_opt] = "agent_id"
+                                    rec_cf = cf_disc["by_option"].get(opt)
+                                    if rec_cf:
+                                        discovery["records"].append(rec_cf)
+                                    if cf_disc.get("option_to_agent_id", {}).get(opt):
+                                        discovery["option_to_agent_id"][out_opt] = cf_disc["option_to_agent_id"][opt]
+                                    if opt in (cf_disc.get("disabled") or set()):
+                                        discovery["disabled"].add(out_opt)
+                                    if opt in (cf_disc.get("mechanical_safety_tags") or {}):
+                                        discovery["mechanical_safety_tags"][out_opt] = cf_disc["mechanical_safety_tags"][opt]
+                                    frame_by_option[out_opt] = cf
+                        except Exception:
+                            cross_origin_iframe_detected = True
+
                     options = discovery["options"]
                     records = discovery["records"]
                     hints = discovery["hints"]
@@ -548,13 +741,19 @@ class NavigatorAgent:
                         "elements": button_inventory,
                     })
 
-                    safe_options = [o for o in options if o not in disabled]
-                    if not safe_options:
-                        stopped_reason = "NO_ACTIONABLE_CONTROLS"
+                    if blocked_external_navigations:
+                        stopped_reason = "BLOCKED_EXTERNAL_REDIRECT"
+                        emit({
+                            "type": "barrier",
+                            "agent": "navigator",
+                            "step": step,
+                            "reason": f"Blocked outbound navigation to off-domain URL: {blocked_external_navigations[-1]}",
+                            "url": current_url,
+                        })
                         break
 
-                    # Check completion only if the most recent executed step actually changed state
-                    # and wasn't simply filling out a form field prior to submitting.
+                    # Check completion BEFORE checking empty safe_options so terminal
+                    # confirmation/receipt pages with no buttons still complete cleanly.
                     last_exec = next((t for t in reversed(trajectory) if t.get("executed")), None)
                     if (
                         step > 1
@@ -571,6 +770,38 @@ class NavigatorAgent:
                             emit({"type": "status", "agent": "navigator",
                                   "step": step, "message": f"Goal reached: {done_reason}"})
                             break
+
+                    safe_options = [o for o in options if o not in disabled]
+                    if not safe_options:
+                        if discovery.get("closed_shadow_hosts", 0) > 0 or cross_origin_iframe_detected:
+                            stopped_reason = "BLOCKED_BY_UNSUPPORTED_BOUNDARY"
+                            emit({
+                                "type": "barrier",
+                                "agent": "navigator",
+                                "step": step,
+                                "reason": "No actionable controls reachable due to unsupported DOM boundary (closed shadow root or cross-origin iframe).",
+                                "url": current_url,
+                            })
+                        else:
+                            stopped_reason = "NO_ACTIONABLE_CONTROLS"
+                        break
+
+                    occluded_now = discovery.get("occluded") or {}
+                    dismiss_set = set(discovery.get("dismiss_candidates") or [])
+                    unoccluded_non_dismiss = [
+                        o for o in safe_options
+                        if o not in occluded_now and o not in dismiss_set
+                    ]
+                    if occluded_now and _is_protected_overlay(obs) and not unoccluded_non_dismiss:
+                        stopped_reason = "BLOCKED_BY_PROTECTED_OVERLAY"
+                        emit({
+                            "type": "barrier",
+                            "agent": "navigator",
+                            "step": step,
+                            "reason": "Protected confirmation/consent overlay blocks page controls and must not be auto-dismissed.",
+                            "url": current_url,
+                        })
+                        break
 
                     # Detect whether an item has already been added to cart on this run
                     if not item_added_to_cart and any(
@@ -667,8 +898,26 @@ class NavigatorAgent:
                         headless=headless,
                     )
 
-                    decision = ae.ask_ai_navigator(
+                    llm_options = prune_candidate_options(
                         safe_options,
+                        obs,
+                        goal=goal,
+                        goal_tokens=goal_tokens,
+                        item_tokens=item_tokens,
+                        has_named_item_match=has_named_item_match,
+                        on_cart_page=on_cart_page,
+                        on_checkout_page=on_checkout_page,
+                        item_added_to_cart=item_added_to_cart,
+                        wants_multiple_items=wants_multiple_items,
+                        filled_controls=filled_controls,
+                        ambiguous_labels=ambiguous_labels,
+                        mech_tags=mech_tags,
+                    )
+                    ref_map = _build_ref_map(llm_options)
+                    llm_obs = _build_llm_observation(obs, llm_options, safe_options)
+
+                    decision = ae.ask_ai_navigator(
+                        llm_options,
                         goal_with_context,
                         recent_actions,
                         page_url=current_url,
@@ -678,9 +927,10 @@ class NavigatorAgent:
                         max_steps=max_steps,
                         mechanical_safety_tags=mech_tags,
                         disabled_elements=disabled,
-                        observation=obs,
+                        observation=llm_obs,
                         observation_diff=obs_diff,
                         llm_config=self.llm_config,
+                        ref_map=ref_map,
                     )
 
                     # Apply AI ranking + safety penalties + goal-relevance tie-breakers + history costs
@@ -974,18 +1224,59 @@ class NavigatorAgent:
                         prev_operation = None
                         continue
 
-                    locator, _ = await ae.build_locator_for_edge(
-                        page, chosen, hints, agent_ids=agent_id_map
+                    target_frame = frame_by_option.get(chosen, page)
+                    locator, provenance = await ae.build_locator_for_edge(
+                        target_frame, chosen, hints, agent_ids=agent_id_map
                     )
-                    try:
-                        await _hover_and_highlight_choice(
-                            page, locator, chosen, reasoning, headless=headless, emit=emit
+                    if agent_id_map.get(chosen) and provenance != ae.RESOLVE_GROUNDED:
+                        note = (
+                            f"DOM rerendered between discovery and click for '{chosen}'; "
+                            "re-acquiring fresh controls instead of clicking stale selector."
                         )
+                        reflections.append(note)
+                        trajectory.append({
+                            "step": step, "action": chosen, "operation": operation,
+                            "executed": False, "error": "stale DOM rerender", "reflection": note,
+                        })
+                        emit({"type": "reflection", "agent": "navigator",
+                              "step": step, "action": chosen, "note": note})
+                        prev_action = None
+                        prev_operation = None
+                        continue
+                    blocked_before = len(blocked_external_navigations)
+                    try:
+                        if target_frame is page:
+                            await _hover_and_highlight_choice(
+                                page, locator, chosen, reasoning, headless=headless, emit=emit
+                            )
                         try:
                             outcome = await ae.execute_action(page, locator, intent)
                         finally:
-                            await _clear_highlight_choice(locator, page=page, headless=headless)
+                            if target_frame is page:
+                                await _clear_highlight_choice(locator, page=page, headless=headless)
                         await ae.safe_wait_for_load(page)
+                        if len(blocked_external_navigations) > blocked_before:
+                            blocked_url = blocked_external_navigations[-1]
+                            stopped_reason = "BLOCKED_EXTERNAL_REDIRECT"
+                            emit({
+                                "type": "barrier",
+                                "agent": "navigator",
+                                "step": step,
+                                "reason": f"Blocked outbound JS redirect to external URL: {blocked_url}",
+                                "url": current_url,
+                            })
+                            trajectory.append({
+                                "step": step,
+                                "action": chosen,
+                                "operation": operation,
+                                "input_redacted": str(req_input or ""),
+                                "outcome": "blocked_external_redirect",
+                                "executed": False,
+                                "error": f"Blocked off-domain redirect: {blocked_url}",
+                                "url_after": page.url,
+                                "state_changed": False,
+                            })
+                            break
                         await _capture_live_frame(
                             page,
                             emit,
@@ -1054,7 +1345,11 @@ class NavigatorAgent:
 
                 # Final observation after loop
                 await ae.safe_wait_for_load(page)
-                final_url = page.url
+                observed_final = page.url
+                if stopped_reason == "BLOCKED_EXTERNAL_REDIRECT" and observed_final.startswith("chrome-error://"):
+                    final_url = current_url
+                else:
+                    final_url = observed_final
                 try:
                     final_title = await page.title()
                     final_text = await page.evaluate(

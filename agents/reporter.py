@@ -13,6 +13,9 @@ import html
 import json
 import os
 import re
+from urllib.parse import urlparse
+
+import automation_engine as ae
 
 from reconnaissance import (
     CONFIDENCE_CONFIRMED,
@@ -334,6 +337,151 @@ def render_html_report(summary, events=None, *, run_id=""):
 """
 
 
+def _extract_goal_target_phrases(goal):
+    """Extract requested item/entity phrases from plain-English goal text for assertions."""
+    text = str(goal or "").strip()
+    if not text:
+        return []
+    phrases = []
+    # 1. Explicit quoted strings in goal
+    for q in re.findall(r'["\']([^"\']{3,60})["\']', text):
+        val = q.strip()
+        if val and val not in phrases:
+            phrases.append(val)
+    # 2. Proper-noun/title-case spans (e.g. "Sauce Labs Bolt T-Shirt", "Bolt T-Shirt")
+    for m in re.finditer(r"\b([A-Z][A-Za-z0-9-]*(?:\s+(?:[A-Z][A-Za-z0-9-]*|T-Shirt|t-shirt)){1,5})\b", text):
+        cand = m.group(1).strip()
+        if cand and cand.lower() not in ("open menu", "add to cart") and cand not in phrases:
+            phrases.append(cand)
+    return phrases[:3]
+
+
+def _derive_goal_assertions(summary):
+    """Build deterministic Playwright assertions from the original goal & final state."""
+    goal = str(summary.get("goal") or "")
+    verdict = str(summary.get("verdict") or "UNVERIFIABLE").upper()
+    final_url = str(summary.get("final_url") or "")
+    final_text = str(summary.get("final_text") or "")
+    low_goal = goal.lower()
+    assertions = []
+
+    if verdict != "PASS":
+        assertions.append(
+            f'    raise AssertionError("Draft test requires review: run verdict was {verdict}")'
+        )
+        return assertions
+
+    # Assert final destination URL path if we navigated to a specific workflow route
+    parsed = urlparse(final_url)
+    path = parsed.path or ""
+    if path and path != "/":
+        assertions.append(
+            f'    expect(page).to_have_url(re.compile(r"{re.escape(path)}"))'
+        )
+
+    # Assert requested entities/items derived directly from the original goal text
+    for phrase in _extract_goal_target_phrases(goal):
+        if phrase.lower() in final_text.lower() or phrase.lower() in goal.lower():
+            assertions.append(
+                f'    expect(page.locator("body")).to_contain_text(re.compile(r"{re.escape(phrase)}", re.IGNORECASE))'
+            )
+
+    # Milestone assertions based on goal intent (cart / checkout / confirmation)
+    if any(k in low_goal for k in ("checkout", "place order", "order")):
+        if "checkout" in path.lower():
+            assertions.append(
+                '    expect(page.locator("body")).to_contain_text(re.compile(r"checkout", re.IGNORECASE))'
+            )
+    elif "cart" in low_goal or "bag" in low_goal:
+        if "cart" in path.lower() or "cart" in final_text.lower():
+            assertions.append(
+                '    expect(page.locator("body")).to_contain_text(re.compile(r"cart|item", re.IGNORECASE))'
+            )
+
+    if not assertions:
+        title = str(summary.get("final_title") or "").strip()
+        if title:
+            assertions.append(f"    expect(page).to_have_title({title!r})")
+        else:
+            assertions.append(f'    expect(page).to_have_url(re.compile(r".+"))')
+    return assertions
+
+
+def render_playwright_test(summary, events=None, *, run_id=""):
+    """Generate a deterministic, runnable Playwright test script with explicit goal-derived assertions."""
+    rid = _safe_run_id(run_id)
+    fn_suffix = re.sub(r"[^A-Za-z0-9_]", "_", rid)
+    merged_steps = _merge_step_records(summary, events)
+    url = str(summary.get("url") or "https://example.com/")
+    goal = str(summary.get("goal") or "")
+    verdict = str(summary.get("verdict") or "UNVERIFIABLE").upper()
+
+    lines = [
+        '"""Deterministic Playwright test generated from Autonomous QA run.',
+        f"Run ID : {rid}",
+        f"Goal   : {goal}",
+        f"Verdict: {verdict}",
+        '"""',
+        "",
+        "import os",
+        "import re",
+        "from playwright.sync_api import Page, expect",
+        "",
+        "",
+        f"def test_autonomous_qa_{fn_suffix}(page: Page):",
+        f'    """Verify goal: {goal}"""',
+        f"    page.goto({url!r}, wait_until=\"domcontentloaded\")",
+    ]
+
+    pw_idx = 0
+    for st in merged_steps:
+        if not st.get("executed"):
+            continue
+        action = str(st.get("action") or st.get("chosen") or "").strip()
+        if not action:
+            continue
+        op = str(st.get("operation") or "click").lower()
+        raw_inp = st.get("input_redacted")
+        base_label = re.sub(r"\s+#\d+$", "", action)
+        nth_match = re.search(r"\s+#(\d+)$", action)
+        nth_idx = int(nth_match.group(1)) - 1 if nth_match else 0
+
+        lines.append(f"    # Step {st['step']}: {op} -> {action}")
+        if nth_match:
+            target_expr = (
+                f'page.locator("button, a, [role=button], input, select, textarea")'
+                f'.filter(has_text=re.compile(r"^{re.escape(base_label)}$")).nth({nth_idx})'
+            )
+        else:
+            target_expr = (
+                f'page.get_by_label({base_label!r}).or_('
+                f'page.get_by_placeholder({base_label!r})).or_('
+                f'page.get_by_role("button", name={base_label!r})).or_('
+                f'page.get_by_role("link", name={base_label!r})).or_('
+                f'page.get_by_text({base_label!r})).first'
+            )
+
+        if op == ae.OP_FILL:
+            if raw_inp == "[redacted]":
+                pw_idx += 1
+                env_name = "TEST_PASSWORD" if pw_idx == 1 else f"TEST_SECRET_{pw_idx}"
+                lines.append(f'    {target_expr}.fill(os.environ.get({env_name!r}, ""))')
+            else:
+                lines.append(f"    {target_expr}.fill({str(raw_inp or '')!r})")
+        elif op == ae.OP_SELECT:
+            lines.append(f"    {target_expr}.select_option({str(raw_inp or '')!r})")
+        elif op == ae.OP_TOGGLE:
+            lines.append(f"    {target_expr}.check()")
+        else:
+            lines.append(f"    {target_expr}.click()")
+
+    lines.append("")
+    lines.append("    # Explicit assertions derived from the original goal (fail when state is absent)")
+    lines.extend(_derive_goal_assertions(summary))
+    lines.append("")
+    return "\n".join(lines)
+
+
 class ReporterAgent:
     """Persists site learning into SiteMemory and builds structured reports."""
 
@@ -432,10 +580,19 @@ class ReporterAgent:
         json_path = os.path.join(report_dir, f"{rid}_report.json")
         md_path = os.path.join(report_dir, f"{rid}_report.md")
         html_path = os.path.join(report_dir, f"{rid}_report.html")
+        py_path = os.path.join(report_dir, f"{rid}_playwright_test.py")
         with open(json_path, "w", encoding="utf-8") as fh:
             json.dump(payload, fh, indent=2, default=str)
         with open(md_path, "w", encoding="utf-8") as fh:
             fh.write(render_markdown_report(summary, events, run_id=rid))
         with open(html_path, "w", encoding="utf-8") as fh:
             fh.write(render_html_report(summary, events, run_id=rid))
-        return {"run_id": rid, "json": json_path, "md": md_path, "html": html_path}
+        with open(py_path, "w", encoding="utf-8") as fh:
+            fh.write(render_playwright_test(summary, events, run_id=rid))
+        return {
+            "run_id": rid,
+            "json": json_path,
+            "md": md_path,
+            "html": html_path,
+            "playwright": py_path,
+        }

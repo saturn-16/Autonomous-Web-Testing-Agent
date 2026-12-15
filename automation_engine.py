@@ -1349,7 +1349,37 @@ AGENT_ID_ATTR = "data-agent-id"
 DOM_EXTRACT_JS = """(args) => {
     const [selectorQuery, enableMechanical, idAttr, sensitiveMarkers,
            maxElements, maxHidden, maxName, maxValue, maxBlocker] = args;
-    const elements = Array.from(document.querySelectorAll(selectorQuery));
+    const seenEls = new Set();
+    const elements = [];
+    let closedShadowHosts = 0;
+    let iframeCount = 0;
+
+    function walkRoot(root) {
+        if (!root || !root.querySelectorAll) return;
+        root.querySelectorAll('[' + idAttr + ']').forEach(e => e.removeAttribute(idAttr));
+        for (const el of root.querySelectorAll(selectorQuery)) {
+            if (!seenEls.has(el)) {
+                seenEls.add(el);
+                elements.push(el);
+            }
+        }
+        for (const el of root.querySelectorAll('*')) {
+            const t = (el.tagName || '').toLowerCase();
+            if (t === 'iframe') {
+                const r = el.getBoundingClientRect ? el.getBoundingClientRect() : {width: 0, height: 0};
+                if (r.width > 0 && r.height > 0) iframeCount += 1;
+            }
+            if (el.shadowRoot) {
+                walkRoot(el.shadowRoot);
+            } else if (t.includes('-') || el.hasAttribute('data-closed-shadow')) {
+                const r = el.getBoundingClientRect ? el.getBoundingClientRect() : {width: 0, height: 0};
+                if (r.width > 0 && r.height > 0 && !(el.textContent || '').trim() && el.children.length === 0) {
+                    closedShadowHosts += 1;
+                }
+            }
+        }
+    }
+    walkRoot(document);
     const records = [];
     const hidden = [];
     let hiddenOverflow = 0;
@@ -1358,7 +1388,7 @@ DOM_EXTRACT_JS = """(args) => {
     const occluded = {};
     const dismiss_candidates = [];
     const pageOrigin = window.location.origin;
-    document.querySelectorAll('[' + idAttr + ']').forEach(e => e.removeAttribute(idAttr)); let counter = 0;
+    let counter = 0;
 
     // Accessible-ish role inference without any site knowledge.
     function roleOf(el) {
@@ -1415,7 +1445,14 @@ DOM_EXTRACT_JS = """(args) => {
             return null;
         }
         let top = null;
-        try { top = document.elementFromPoint(cx, cy); } catch (e) { return null; }
+        try {
+            top = document.elementFromPoint(cx, cy);
+            while (top && top.shadowRoot && top !== el) {
+                const deeper = top.shadowRoot.elementFromPoint(cx, cy);
+                if (!deeper || deeper === top) break;
+                top = deeper;
+            }
+        } catch (e) { return null; }
         if (!top) return null;
         // Covered by neither itself, its own descendant, nor an ancestor.
         if (top === el || el.contains(top) || top.contains(el)) return null;
@@ -1570,12 +1607,34 @@ DOM_EXTRACT_JS = """(args) => {
         // Dismiss affordances are collected independently of occlusion: the
         // control that clears an obstruction is itself normally unblocked.
         // They are only reported to the caller when something is occluded.
+        function containerOf(el) {
+            try {
+                let cur = el;
+                while (cur) {
+                    const dlg = cur.closest ? cur.closest('[role="dialog"], dialog, [aria-modal="true"]') : null;
+                    if (dlg) {
+                        const aria = (dlg.getAttribute('aria-label') || '').trim();
+                        if (aria) return aria.slice(0, maxName);
+                        const h = dlg.querySelector('h1, h2, h3, legend, .modal-title');
+                        const ht = h ? (h.innerText || h.textContent || '').trim() : '';
+                        if (ht) return ht.slice(0, maxName);
+                        if (dlg.id) return dlg.id.slice(0, maxName);
+                        return 'dialog';
+                    }
+                    const root = cur.getRootNode ? cur.getRootNode() : null;
+                    cur = (root && root.host) ? root.host : null;
+                }
+            } catch (e) {}
+            return '';
+        }
+
         if (isDismissAffordance(el)) dismiss_candidates.push(name);
         records.push({
             agent_id: String(counter),
             tag: tag,
             role: role,
             name: name,
+            container: containerOf(el),
             type: typeAttr,
             disabled: disabled,
             sensitive: sensitive,
@@ -1611,7 +1670,9 @@ DOM_EXTRACT_JS = """(args) => {
             element_overflow: elementOverflow,
             mechanical_safety_tags: mechanical_safety_tags,
             occluded: occluded,
-            dismiss_candidates: dismiss_candidates
+            dismiss_candidates: dismiss_candidates,
+            closed_shadow_hosts: closedShadowHosts,
+            iframe_count: iframeCount
         };
 }"""
 
@@ -1655,6 +1716,8 @@ async def extract_page_elements(page, selector_query, enable_mechanical=True):
         "by_option": {}, "option_index": {}, "options": [],
         "option_to_agent_id": {},
         "observation_id": observation_id,
+        "closed_shadow_hosts": 0,
+        "iframe_count": 0,
     }
     try:
         raw = await page.evaluate(
@@ -1772,6 +1835,8 @@ async def extract_page_elements(page, selector_query, enable_mechanical=True):
         "option_to_agent_id": option_to_agent_id,
         "element_overflow": int(raw.get("element_overflow") or 0),
         "observation_id": observation_id,
+        "closed_shadow_hosts": int(raw.get("closed_shadow_hosts") or 0),
+        "iframe_count": int(raw.get("iframe_count") or 0),
     }
 
 
@@ -5157,6 +5222,33 @@ def _salvage_navigator_choice(text, available_elements, mechanical_safety_tags=N
             "action_inputs": inputs}
 
 
+def _resolve_navigator_refs(parsed, ref_map):
+    """Expand short ref IDs (e.g. '@e1' or 'e1') back to exact option strings."""
+    if not isinstance(parsed, dict) or not ref_map:
+        return parsed
+    lookup = {}
+    for ref_key, label in ref_map.items():
+        rk = str(ref_key).strip()
+        lookup[rk.lower()] = label
+        lookup[rk.lstrip("@").lower()] = label
+
+    def _map(val):
+        if isinstance(val, str):
+            return lookup.get(val.strip().lower(), val)
+        return val
+
+    out = dict(parsed)
+    if "best_choice" in out:
+        out["best_choice"] = _map(out["best_choice"])
+    if isinstance(out.get("ranked_backup"), list):
+        out["ranked_backup"] = [_map(x) for x in out["ranked_backup"]]
+    if isinstance(out.get("action_inputs"), dict):
+        out["action_inputs"] = {_map(k): v for k, v in out["action_inputs"].items()}
+    if isinstance(out.get("safety_tags"), dict):
+        out["safety_tags"] = {_map(k): v for k, v in out["safety_tags"].items()}
+    return out
+
+
 def _validate_navigator_response(parsed, available_elements):
     if not isinstance(parsed, dict):
         return "response was not a JSON object"
@@ -5393,7 +5485,8 @@ def ask_ai_navigator(available_elements, goal, recent_actions,
                      runtime_plan_proposed=False,
                      pending_final_evidence=None,
                      observation=None,
-                     observation_diff=None, llm_config=None):
+                     observation_diff=None, llm_config=None,
+                     ref_map=None):
     """
     The ALL-NEW Navigator.
 
@@ -5669,6 +5762,18 @@ def ask_ai_navigator(available_elements, goal, recent_actions,
             ]
         relevance_block = "\n".join(_lines) + "\n"
 
+    ref_block = ""
+    if ref_map:
+        ref_lines = [
+            "\nSHORT ELEMENT REFS (you may answer using either the short ref like '@e1' OR the exact option string):"
+        ]
+        for ref_id, opt_label in ref_map.items():
+            rec = observation.record_for(opt_label) if observation is not None else None
+            c_hint = f" | dialog={rec['container']}" if rec and rec.get("container") else ""
+            r_hint = f" [{rec.get('role') or rec.get('tag') or 'control'}{c_hint}]" if rec else ""
+            ref_lines.append(f"  {ref_id} -> {opt_label!r}{r_hint}")
+        ref_block = "\n".join(ref_lines) + "\n"
+
     base_prompt = (
         f"USER GOAL: {goal}\n\n"
         f"RECENT ACTIONS ALREADY TAKEN (do not blindly repeat these; consider the full flow): {recent_actions_text}\n"
@@ -5676,7 +5781,8 @@ def ask_ai_navigator(available_elements, goal, recent_actions,
         f"{final_evidence_block}"
         f"{occluded_block}"
         f"{context_block}\n"
-        f"{options_block}\n\n"
+        f"{options_block}\n"
+        f"{ref_block}\n"
         f"{relevance_block}"
         f"{disabled_block}"
         f"{unproductive_block}"
@@ -5737,6 +5843,7 @@ def ask_ai_navigator(available_elements, goal, recent_actions,
                               "and recovered the decision from it.")
                         return parsed
                     raise ValueError("response JSON could not be parsed or repaired")
+                parsed = _resolve_navigator_refs(parsed, ref_map)
                 error = _validate_navigator_response(parsed, available_elements)
                 if error is None:
                     return parsed
@@ -5745,6 +5852,7 @@ def ask_ai_navigator(available_elements, goal, recent_actions,
                 # classifications, so only a salvage that satisfies the same
                 # validator is acceptable here.
                 salvaged = _salvage_navigator_choice(raw, available_elements, mechanical_safety_tags)
+                salvaged = _resolve_navigator_refs(salvaged, ref_map)
                 if salvaged is not None and \
                         _validate_navigator_response(salvaged, available_elements) is None:
                     print(f"[Navigator] Response was incomplete ({error}); "

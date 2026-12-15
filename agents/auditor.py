@@ -70,7 +70,13 @@ class AuditorAgent:
                 ),
             }
 
-        if stopped_reason in ("STOPPED_AWAITING_CONFIRMATION", "BLOCKED_BY_ACCESS_CONTROL"):
+        if stopped_reason in (
+            "STOPPED_AWAITING_CONFIRMATION",
+            "BLOCKED_BY_ACCESS_CONTROL",
+            "BLOCKED_EXTERNAL_REDIRECT",
+            "BLOCKED_BY_PROTECTED_OVERLAY",
+            "BLOCKED_BY_UNSUPPORTED_BOUNDARY",
+        ):
             return {
                 "verdict": "BLOCKED",
                 "confidence": 1.0,

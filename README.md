@@ -1,3 +1,13 @@
+---
+title: Autonomous Web Testing Agent
+emoji: 🧪
+colorFrom: blue
+colorTo: green
+sdk: docker
+app_port: 7860
+pinned: false
+---
+
 # Autonomous Web Testing Agent
 
 An AI-powered autonomous web testing and pathfinding agent that uses directed state-graph exploration combined with LLM-based heuristic weighting to intelligently navigate web applications, complete workflows, and generate structured audit reports.
