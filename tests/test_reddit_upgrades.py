@@ -150,6 +150,67 @@ class _MatrixSite:
                         + "".join(items)
                         + "</body></html>"
                     )
+                elif self.path == "/swag_multi":
+                    body = (
+                        "<!doctype html><html><head><title>Swag Inventory</title></head><body>"
+                        "<a id='cart' href='/cart.html'>Cart, empty</a>"
+                        "<select aria-label='Sort products'><option>Name (A to Z)</option></select>"
+                        "<button type='button' class='addBtn'>Add to cart</button>"
+                        "<button type='button' class='addBtn'>Add to cart</button>"
+                        "<button type='button' class='addBtn'>Add to cart</button>"
+                        "<button type='button' class='addBtn'>Add to cart</button>"
+                        "<script>"
+                        "let count = 0;"
+                        "document.querySelectorAll('.addBtn').forEach(b => {"
+                        "  b.onclick = () => {"
+                        "    if (b.textContent === 'Add to cart') {"
+                        "      count += 1; b.textContent = 'Remove';"
+                        "      document.getElementById('cart').textContent = 'Cart, ' + count + ' items';"
+                        "    }"
+                        "  };"
+                        "});"
+                        "</script>"
+                        "</body></html>"
+                    )
+                elif self.path == "/cart.html":
+                    body = (
+                        "<!doctype html><html><head><title>Your Cart</title></head><body>"
+                        "<a id='cart' href='/cart.html'>Cart, 2 items</a>"
+                        "<div class='item'>Sauce Labs Bike Light "
+                        "  <button type='button' onclick=\"this.parentElement.remove(); document.getElementById('cart').textContent='Cart, 1 items';\">Remove</button>"
+                        "</div>"
+                        "<div class='item'>Sauce Labs Bolt T-Shirt "
+                        "  <button type='button' onclick=\"this.parentElement.remove(); document.getElementById('cart').textContent='Cart, 1 items';\">Remove</button>"
+                        "</div>"
+                        "<button type='button' onclick=\"window.location.href='/swag_multi'\">Continue Shopping</button>"
+                        "<button type='button' onclick=\"window.location.href='/checkout-step-one.html'\">Checkout</button>"
+                        "</body></html>"
+                    )
+                elif self.path == "/checkout-step-one.html":
+                    body = (
+                        "<!doctype html><html><head><title>Checkout: Info</title></head><body>"
+                        "<input id='fn' type='text' placeholder='First Name'>"
+                        "<input id='ln' type='text' placeholder='Last Name'>"
+                        "<input id='zip' type='text' placeholder='Zip/Postal Code'>"
+                        "<button type='button' onclick=\"if(document.getElementById('fn').value && document.getElementById('ln').value && document.getElementById('zip').value){window.location.href='/checkout-step-two.html';}\">Continue</button>"
+                        "<button type='button' onclick=\"window.location.href='/cart.html'\">Cancel</button>"
+                        "</body></html>"
+                    )
+                elif self.path == "/checkout-step-two.html":
+                    body = (
+                        "<!doctype html><html><head><title>Checkout: Overview</title></head><body>"
+                        "<h1>Checkout: Overview</h1><p>Sauce Labs Bike Light</p>"
+                        "<button type='button' onclick=\"window.location.href='/checkout-complete.html'\">Finish</button>"
+                        "<button type='button' onclick=\"window.location.href='/swag_multi'\">Cancel</button>"
+                        "</body></html>"
+                    )
+                elif self.path == "/checkout-complete.html":
+                    body = (
+                        "<!doctype html><html><head><title>Checkout: Complete!</title></head><body>"
+                        "<h1>Thank you for your order!</h1>"
+                        "<p>Your order has been dispatched.</p>"
+                        "</body></html>"
+                    )
                 else:
                     body = "<!doctype html><html><body><h1>Home</h1></body></html>"
                 raw = body.encode("utf-8")
@@ -549,6 +610,125 @@ class TestPriority3PlaywrightExport(unittest.TestCase):
             finally:
                 srv.shutdown()
                 srv.server_close()
+
+
+class TestMultiItemCartRemoveAndOrder(unittest.TestCase):
+    def test_add_two_products_remove_one_in_cart_and_place_order(self):
+        nav = NavigatorAgent()
+        auditor = AuditorAgent()
+        goal = "Add 2 products to cart, open cart, remove 1 item from cart, and place the order for the remaining item"
+
+        def fake_llm(prompt, llm_config=None):
+            if "Quick completion check" in prompt:
+                reached = "/checkout-complete.html" in prompt
+                return json.dumps({"goal_reached": reached, "reason": "Order placed." if reached else "Not complete."})
+            if "Independent QA Auditor" in prompt:
+                return json.dumps({
+                    "verdict": "PASS",
+                    "confidence": 0.95,
+                    "evidence": ["Added 2 items, removed 1 in cart, completed order."],
+                    "issues_found": [],
+                    "explanation": "Full multi-item checkout flow completed cleanly.",
+                })
+            # Intentionally test resilience when LLM suggests premature Checkout on cart page
+            # or omits dummy input values on checkout-step-one
+            if "/cart.html" in prompt and "Checkout" in prompt:
+                return json.dumps({
+                    "best_choice": "Checkout",
+                    "ranked_backup": ["Remove #2"],
+                    "action_inputs": {},
+                    "reasoning": "Prematurely click checkout.",
+                    "safety_tags": {"Checkout": 0, "Remove #2": -2},
+                })
+            if "/checkout-step-one.html" in prompt:
+                return json.dumps({
+                    "best_choice": "First Name",
+                    "ranked_backup": ["Last Name", "Zip/Postal Code", "Continue"],
+                    "action_inputs": {},
+                    "reasoning": "Fill checkout info.",
+                    "safety_tags": {"First Name": 0, "Last Name": 0, "Zip/Postal Code": 0, "Continue": 0},
+                })
+            if "/checkout-step-two.html" in prompt:
+                return json.dumps({
+                    "best_choice": "Finish",
+                    "ranked_backup": [],
+                    "action_inputs": {},
+                    "reasoning": "Finish order.",
+                    "safety_tags": {"Finish": -2},
+                })
+            return json.dumps({
+                "best_choice": "Add to cart #2",
+                "ranked_backup": ["Add to cart #3"],
+                "action_inputs": {},
+                "reasoning": "Add product.",
+                "safety_tags": {"Add to cart #2": 0, "Add to cart #3": 0},
+            })
+
+        asked_confirm = []
+
+        async def _approve(info):
+            asked_confirm.append(info["action"])
+            return True
+
+        with _MatrixSite() as site:
+            with mock.patch.object(ae, "_invoke_llm_chat", side_effect=fake_llm):
+                res = asyncio.run(
+                    nav.run(
+                        url=site.base_url + "/swag_multi",
+                        goal=goal,
+                        max_steps=20,
+                        headless=True,
+                        safety_mode="interactive",
+                        on_confirm=_approve,
+                    )
+                )
+                audit = auditor.audit(
+                    goal=goal,
+                    trajectory=res["trajectory"],
+                    final_url=res["final_url"],
+                    final_title=res["final_title"],
+                    final_text=res["final_text"],
+                    final_elements=res["final_elements"],
+                    stopped_reason=res["stopped_reason"],
+                )
+        executed_actions = [t["action"] for t in res["trajectory"] if t.get("executed")]
+        add_count = sum(1 for a in executed_actions if a.lower().startswith("add to cart"))
+        rem_count = sum(1 for a in executed_actions if a.lower().startswith("remove"))
+        self.assertEqual(add_count, 2)
+        self.assertEqual(rem_count, 1)
+        self.assertNotIn("Remove #2", asked_confirm)
+        self.assertIn("Checkout", asked_confirm)
+        self.assertIn("Checkout", executed_actions)
+        self.assertIn("Finish", executed_actions)
+        self.assertIn("/checkout-complete.html", res["final_url"])
+        self.assertEqual(res["stopped_reason"], "NAVIGATOR_GOAL_REACHED")
+        self.assertEqual(audit["verdict"], "PASS")
+
+    def test_auditor_rejects_false_pass_when_remove_or_finish_or_target_missing(self):
+        auditor = AuditorAgent()
+        optimistic_llm = json.dumps({
+            "verdict": "PASS",
+            "confidence": 0.0,
+            "evidence": ["Reached checkout."],
+            "issues_found": [],
+            "explanation": "Arrived on checkout.",
+        })
+        with mock.patch.object(ae, "_invoke_llm_chat", return_value=optimistic_llm):
+            audit = auditor.audit(
+                goal="Add 2 products including Sauce Labs Bolt T-Shirt, remove 1 in cart, and place the order",
+                trajectory=[
+                    {"step": 1, "action": "Add to cart #2", "operation": "click", "executed": True, "state_changed": True},
+                    {"step": 2, "action": "Cart, 1 items", "operation": "click", "executed": True, "state_changed": True},
+                    {"step": 3, "action": "Checkout", "operation": "click", "executed": True, "state_changed": True},
+                ],
+                final_url="https://www.saucedemo.com/checkout-step-one.html",
+                final_title="Swag Labs",
+                final_text="Checkout: Your Information",
+                final_elements=["First Name", "Last Name", "Zip/Postal Code", "Continue"],
+                stopped_reason="MAX_DEPTH_EXHAUSTED",
+            )
+        self.assertEqual(audit["verdict"], "FAIL")
+        self.assertGreaterEqual(len(audit["issues_found"]), 3)
 
 
 if __name__ == "__main__":

@@ -238,6 +238,90 @@ def _is_protected_overlay(obs):
     return False
 
 
+_WORD_COUNTS = {"one": 1, "two": 2, "three": 3, "four": 4, "five": 5}
+
+
+def _parse_cart_workflow(goal):
+    """Parse multi-item add count, cart removal intent, and order-completion intent."""
+    low = str(goal or "").lower()
+    requested_add_count = 1
+    m_add = re.search(
+        r"\b(?:add|put|select|pick|buy)\s+(one|two|three|four|five|\d+)\b"
+        r"|\b(one|two|three|four|five|\d+)\s+(?:items?|products?|shirts?|bags?|things?)\b",
+        low,
+    )
+    if m_add:
+        tok = (m_add.group(1) or m_add.group(2) or "").strip()
+        if tok.isdigit():
+            requested_add_count = max(1, int(tok))
+        elif tok in _WORD_COUNTS:
+            requested_add_count = _WORD_COUNTS[tok]
+
+    wants_cart_remove = bool(re.search(
+        r"\b(?:remove|delete|drop|take\s+out)\b.*\b(?:one|1|two|2|item|items|product|products|cart|bag)\b"
+        r"|\b(?:one|1|an)\s+(?:item|product)\s+(?:from|in)\s+(?:the\s+)?cart\b",
+        low,
+    ))
+    requested_remove_count = 0
+    if wants_cart_remove:
+        requested_remove_count = 1
+        m_rem = re.search(r"\b(?:remove|delete|drop)\s+(one|two|three|\d+)\b", low)
+        if m_rem:
+            rtok = m_rem.group(1).strip()
+            if rtok.isdigit():
+                requested_remove_count = max(1, int(rtok))
+            elif rtok in _WORD_COUNTS:
+                requested_remove_count = _WORD_COUNTS[rtok]
+
+    wants_place_order = bool(
+        any(k in low for k in ("place order", "place the order", "complete order", "finish order", "finish checkout", "order place"))
+        or ("order" in low and any(v in low for v in ("place", "complete", "finish", "submit")))
+    )
+    return requested_add_count, wants_cart_remove, requested_remove_count, wants_place_order
+
+
+def _extract_cart_count(options, page_text=""):
+    """Extract numeric shopping-cart count from visible cart controls/text if present."""
+    for o in (options or ()):
+        low = str(o or "").lower()
+        if "cart, empty" in low:
+            return 0
+        m = re.search(r"\bcart[,\s\(]*(\d+)\b", low)
+        if m:
+            return int(m.group(1))
+    m_txt = re.search(r"\bcart,\s*(\d+)\s*item", str(page_text or "").lower())
+    if m_txt:
+        return int(m_txt.group(1))
+    return None
+
+
+def _default_checkout_input(chosen, target_record):
+    """Return safe dummy test input for non-sensitive checkout form fields when omitted."""
+    if (target_record or {}).get("sensitive"):
+        return None
+    low = " ".join(
+        str((target_record or {}).get(k) or "")
+        for k in ("name", "aria_label", "placeholder", "id")
+    ).lower() + " " + str(chosen or "").lower()
+    if any(k in low for k in ("password", "passcode", "secret", "token", "pin", "cvv", "card")):
+        return None
+    if "first" in low:
+        return "Jane"
+    if "last" in low:
+        return "Doe"
+    if "zip" in low or "postal" in low or "postcode" in low:
+        return "94107"
+    if "email" in low:
+        return "qa@example.test"
+    if "phone" in low:
+        return "5550100"
+    if "city" in low:
+        return "San Francisco"
+    if "address" in low or "street" in low:
+        return "123 Test St"
+    return None
+
+
 def prune_candidate_options(
     safe_options,
     obs,
@@ -249,7 +333,10 @@ def prune_candidate_options(
     on_cart_page=False,
     on_checkout_page=False,
     item_added_to_cart=False,
+    all_items_added=False,
     wants_multiple_items=False,
+    wants_cart_remove=False,
+    needs_cart_remove_now=False,
     filled_controls=None,
     ambiguous_labels=None,
     mech_tags=None,
@@ -280,17 +367,27 @@ def prune_candidate_options(
             score += 400.0
         rec = obs.record_for(opt) if obs is not None else None
         if _is_destructive_control(opt, rec, mech_tags.get(opt, 0)):
-            dest_wanted = any(k in low_goal and k in low_opt for k in ("checkout", "place order", "complete", "delete", "logout"))
+            checkout_wanted = any(w in low_goal for w in ("checkout", "order", "buy", "pay", "purchase"))
+            dest_wanted = (
+                (checkout_wanted and any(w in low_opt for w in ("checkout", "finish", "place order", "complete")))
+                or any(k in low_goal and k in low_opt for k in ("remove", "delete", "logout", "sign out"))
+            )
             if not dest_wanted:
                 score += 350.0
         overlap = len(goal_tokens & opt_tokens)
         score -= min(24.0, overlap * 6.0)
         if has_named_item_match and not (item_tokens & opt_tokens) and re.match(r"^(add to cart|add to bag|add|select|buy)\s+#\d+$", low_opt):
             score += 60.0
-        if item_added_to_cart and not wants_multiple_items and re.match(r"^(add to cart|add to bag|add to basket|remove)\b", low_opt):
+        if wants_multiple_items and not all_items_added and not has_named_item_match and re.match(r"^(add to cart|add to bag|add to basket)\b", low_opt):
+            score -= 10.0
+        if (all_items_added or (item_added_to_cart and not wants_multiple_items)) and re.match(r"^(add to cart|add to bag|add to basket)\b", low_opt):
+            score += 120.0
+        if needs_cart_remove_now and low_opt.startswith("remove"):
+            score -= 25.0
+        elif not needs_cart_remove_now and low_opt.startswith("remove"):
             score += 120.0
         if on_cart_page and "checkout" in low_opt:
-            score -= 15.0
+            score += 100.0 if needs_cart_remove_now else -15.0
         if on_checkout_page and (
             ae.operation_for_record(rec) in ae._INPUT_OPERATIONS
             and opt not in filled_controls
@@ -357,20 +454,37 @@ class NavigatorAgent:
         except Exception:
             return f"Previous attempt {action!r} did not advance ({reason}); choose a different grounded control."
 
-    def _should_stop_check(self, *, goal, url, title, page_text, trajectory, subgoals):
+    def _should_stop_check(self, *, goal, url, title, page_text, trajectory, subgoals,
+                           cart_adds_done=0, max_cart_count_seen=0, cart_removes_done=0):
         """Ask the Navigator whether the goal appears complete so the Auditor can check."""
         executed = [t for t in trajectory if t.get("executed")]
         if not executed:
             return False, ""
+        req_adds, wants_remove, req_removes, wants_place_order = _parse_cart_workflow(goal)
         goal_low = str(goal or "").lower()
         actions_low = " ".join(str(t.get("action") or "").lower() for t in executed)
-        if ("checkout" in goal_low or "place order" in goal_low or "place the order" in goal_low):
+        add_exec_count = sum(
+            1 for t in executed
+            if re.match(r"^(add to cart|add to bag|add to basket)\b", str(t.get("action") or "").lower())
+        )
+        if req_adds >= 2 and max(cart_adds_done, max_cart_count_seen, add_exec_count) < req_adds:
+            return False, ""
+        if wants_remove and max(cart_removes_done, sum(1 for t in executed if str(t.get("action") or "").lower().startswith("remove"))) < req_removes:
+            return False, ""
+        if ("checkout" in goal_low or wants_place_order):
             if "checkout" not in actions_low and "checkout" not in str(url or "").lower():
                 return False, ""
-            if ("place order" in goal_low or "place the order" in goal_low) and not (
-                "finish" in actions_low or "complete" in str(url or "").lower()
+            if wants_place_order and not (
+                "finish" in actions_low
+                or "place order" in actions_low
+                or "complete" in str(url or "").lower()
             ):
                 return False, ""
+        if wants_place_order and (
+            "complete" in str(url or "").lower()
+            or "thank you for your order" in str(page_text or "").lower()
+        ):
+            return True, "Order confirmation reached after completing all requested workflow steps."
         prompt = (
             "Quick completion check — did the last action(s) reach EVERY part of the goal?\n"
             "Do NOT return true if remaining goal steps (like Checkout, filling a form, or Finish) have not yet been executed.\n"
@@ -414,10 +528,19 @@ class NavigatorAgent:
         last_outgoing_filled_count = {}
         ambiguous_labels = set()
         item_added_to_cart = False
-        wants_multiple_items = bool(re.search(
-            r"\b(two|three|four|five|multiple|all|several|\d+)\s+(items?|products?|shirts?|bags?)\b",
+        (
+            requested_add_count,
+            wants_cart_remove,
+            requested_remove_count,
+            wants_place_order,
+        ) = _parse_cart_workflow(goal)
+        wants_multiple_items = requested_add_count >= 2 or bool(re.search(
+            r"\b(multiple|all|several)\s+(items?|products?|shirts?|bags?)\b",
             str(goal or "").lower(),
         ))
+        cart_adds_done = 0
+        cart_removes_done = 0
+        max_cart_count_seen = 0
         reflections = []
         recent_actions = []
         prev_obs = None
@@ -764,6 +887,9 @@ class NavigatorAgent:
                         done, done_reason = self._should_stop_check(
                             goal=goal, url=current_url, title=title,
                             page_text=ui_text, trajectory=trajectory, subgoals=subgoals,
+                            cart_adds_done=cart_adds_done,
+                            max_cart_count_seen=max_cart_count_seen,
+                            cart_removes_done=cart_removes_done,
                         )
                         if done:
                             stopped_reason = "NAVIGATOR_GOAL_REACHED"
@@ -803,19 +929,33 @@ class NavigatorAgent:
                         })
                         break
 
-                    # Detect whether an item has already been added to cart on this run
-                    if not item_added_to_cart and any(
-                        re.search(r"\bcart,\s*[1-9]\d*\s*item", str(o or "").lower())
-                        for o in safe_options
-                    ):
-                        item_added_to_cart = True
+                    # Track live shopping-cart quantity and stage progress
+                    obs_cart_count = _extract_cart_count(safe_options, ui_text)
+                    if obs_cart_count is not None:
+                        if obs_cart_count > 0:
+                            item_added_to_cart = True
+                        max_cart_count_seen = max(max_cart_count_seen, obs_cart_count)
+                    effective_cart_count = (
+                        obs_cart_count
+                        if obs_cart_count is not None
+                        else max(0, cart_adds_done - cart_removes_done)
+                    )
+                    all_items_added = (
+                        max_cart_count_seen >= requested_add_count
+                        or cart_adds_done >= requested_add_count
+                    )
 
                     _stop_words = {
                         "and", "the", "for", "with", "into", "from", "this", "that",
-                        "open", "click", "page", "item", "add", "verify", "then",
-                        "shopping", "continue",
+                        "open", "click", "page", "item", "items", "add", "verify",
+                        "then", "shopping", "continue", "remaining", "each", "both",
                     }
-                    _workflow_words = {"cart", "bag", "checkout", "place", "order"}
+                    _workflow_words = {
+                        "cart", "bag", "basket", "checkout", "place", "order",
+                        "product", "products", "remove", "delete", "drop",
+                        "finish", "complete", "sort", "one", "two", "three",
+                        "four", "five",
+                    }
                     goal_tokens = {
                         tok for tok in re.findall(r"[a-z0-9]{3,}", (goal or "").lower())
                         if tok not in _stop_words
@@ -824,7 +964,17 @@ class NavigatorAgent:
                     low_cur_url = (current_url or "").lower()
                     on_cart_page = "/cart" in low_cur_url
                     on_checkout_page = "/checkout" in low_cur_url
-                    has_named_item_match = any(
+                    needs_cart_remove_now = bool(
+                        on_cart_page
+                        and wants_cart_remove
+                        and cart_removes_done < requested_remove_count
+                        and (
+                            effective_cart_count >= 2
+                            or sum(1 for o in safe_options if o.lower().startswith("remove")) >= 2
+                            or (effective_cart_count >= 1 and requested_add_count == 1)
+                        )
+                    )
+                    has_named_item_match = bool(item_tokens) and any(
                         (
                             obs.status_of(o) not in (ae.OBS_AMBIGUOUS, ae.OBS_HIDDEN, ae.OBS_OBSCURED)
                             and o not in ambiguous_labels
@@ -847,13 +997,33 @@ class NavigatorAgent:
                         goal_with_context += (
                             "\nCHECKOUT PAGE OPEN: Do NOT go back to 'Cart' or 'Cancel'. Fill any empty checkout fields ('First Name', 'Last Name', 'Zip/Postal Code') with safe placeholder strings if needed, or click 'Continue' / 'Finish'."
                         )
+                    elif needs_cart_remove_now:
+                        goal_with_context += (
+                            f"\nCART PAGE OPEN — REMOVE STEP REQUIRED FIRST: Cart currently has {effective_cart_count} item(s). "
+                            f"The goal asks to remove {requested_remove_count} item(s) in the cart BEFORE Checkout. "
+                            "Pick a unique 'Remove' button (e.g. 'Remove #2' if bare 'Remove' is ambiguous); do NOT click 'Checkout' yet."
+                        )
                     elif on_cart_page:
                         goal_with_context += (
-                            "\nCART PAGE OPEN: You are ALREADY on the shopping cart page. Do NOT click 'Cart' or 'Continue Shopping' — click 'Checkout' (or finish goal verification) now."
+                            "\nCART PAGE OPEN: You are ALREADY on the shopping cart page. Do NOT remove more items or click 'Cart' or 'Continue Shopping' — click 'Checkout' (or finish goal verification) now."
                         )
-                    elif item_added_to_cart and not wants_multiple_items:
+                    elif wants_multiple_items and not all_items_added:
+                        if any(o.lower() == "back to products" for o in safe_options) and any(
+                            o.lower().startswith("remove") for o in safe_options
+                        ):
+                            goal_with_context += (
+                                f"\nCART STATUS: Cart has {effective_cart_count}/{requested_add_count} item(s). "
+                                "This item is already added; click 'Back to products' to return to the catalog and add the next item."
+                            )
+                        else:
+                            goal_with_context += (
+                                f"\nCART STATUS: Cart currently has {effective_cart_count} of {requested_add_count} requested item(s). "
+                                "Add another product now before opening the cart or checkout."
+                            )
+                    elif all_items_added or (item_added_to_cart and not wants_multiple_items):
                         goal_with_context += (
-                            "\nCART STATUS: Target item has ALREADY been added to the cart. Do NOT click any more 'Add to cart' buttons; next open the Shopping Cart and proceed to Checkout."
+                            f"\nCART STATUS: Requested item count ({effective_cart_count}/{requested_add_count}) is already in the cart. "
+                            "Do NOT click any more 'Add to cart' or 'Remove' buttons on the catalog; open the Shopping Cart now."
                         )
                     elif has_named_item_match:
                         goal_with_context += (
@@ -908,7 +1078,10 @@ class NavigatorAgent:
                         on_cart_page=on_cart_page,
                         on_checkout_page=on_checkout_page,
                         item_added_to_cart=item_added_to_cart,
+                        all_items_added=all_items_added,
                         wants_multiple_items=wants_multiple_items,
+                        wants_cart_remove=wants_cart_remove,
+                        needs_cart_remove_now=needs_cart_remove_now,
                         filled_controls=filled_controls,
                         ambiguous_labels=ambiguous_labels,
                         mech_tags=mech_tags,
@@ -979,27 +1152,40 @@ class NavigatorAgent:
                         ):
                             base += 35
 
-                        # Do not keep adding extra unrelated items once cart already has the item.
-                        if (
-                            item_added_to_cart
-                            and not wants_multiple_items
-                            and re.match(r"^(add to cart|add to bag|add to basket)\b", low_opt)
-                        ):
-                            base += 120
+                        # Avoid adding more items once requested item count is already in cart
+                        is_add_btn = bool(re.match(r"^(add to cart|add to bag|add to basket)\b", low_opt))
+                        if is_add_btn:
+                            if all_items_added or (item_added_to_cart and not wants_multiple_items):
+                                base += 120
+                            elif wants_multiple_items and not all_items_added and not has_named_item_match:
+                                base -= 12.0
 
-                        # Stage-aware Cart / Checkout workflow progression
+                        # Stage-aware Cart / Remove / Checkout workflow progression
                         if on_cart_page:
-                            if (
-                                low_opt.startswith("cart")
-                                or "continue shopping" in low_opt
-                                or low_opt.startswith("back to")
-                            ):
-                                base += 80
-                            elif "checkout" in low_opt and any(
-                                k in (goal or "").lower()
-                                for k in ("checkout", "order", "buy", "pay")
-                            ):
-                                base -= 6.0
+                            if needs_cart_remove_now:
+                                if (
+                                    low_opt.startswith("cart")
+                                    or "continue shopping" in low_opt
+                                    or low_opt.startswith("back to")
+                                    or "checkout" in low_opt
+                                ):
+                                    base += 120
+                                elif low_opt.startswith("remove"):
+                                    base -= 18.0
+                            else:
+                                if (
+                                    low_opt.startswith("cart")
+                                    or "continue shopping" in low_opt
+                                    or low_opt.startswith("back to")
+                                ):
+                                    base += 80
+                                elif low_opt.startswith("remove"):
+                                    base += 200
+                                elif "checkout" in low_opt and any(
+                                    k in (goal or "").lower()
+                                    for k in ("checkout", "order", "buy", "pay")
+                                ):
+                                    base -= 14.0
                         elif on_checkout_page:
                             if (
                                 low_opt.startswith("cart")
@@ -1014,10 +1200,23 @@ class NavigatorAgent:
                             ):
                                 base -= 8.0
                             elif low_opt in ("continue", "finish", "place order", "complete"):
-                                base += (20 if has_unfilled_checkout_inputs else -8.0)
-                        elif item_added_to_cart and not wants_multiple_items:
+                                base += (20 if has_unfilled_checkout_inputs else -15.0)
+                        elif wants_multiple_items and not all_items_added:
+                            if low_opt.startswith("cart"):
+                                base += 60
+                            elif low_opt.startswith("remove"):
+                                base += 160
+                            elif low_opt == "back to products" and any(
+                                o.lower().startswith("remove") for o in safe_options
+                            ):
+                                base -= 12.0
+                        elif all_items_added or (item_added_to_cart and not wants_multiple_items):
                             if "continue shopping" in low_opt or low_opt.startswith("back to"):
                                 base += 40
+                            elif low_opt.startswith("remove"):
+                                base += 200
+                            elif low_opt.startswith("cart"):
+                                base -= 14.0
 
                         rec = obs.record_for(opt)
                         m_tag = mech_tags.get(opt, 0)
@@ -1026,14 +1225,22 @@ class NavigatorAgent:
                             base += 400
                         elif _is_destructive_control(opt, rec, a_tag):
                             # Avoid unprompted destructive/logout actions unless explicitly named in goal
-                            dest_allowed = any(
-                                k in (goal or "").lower()
-                                for k in ("checkout", "place order", "complete", "delete", "logout", "sign out")
-                                if k in low_opt
+                            low_goal_str = str(goal or "").lower()
+                            checkout_wanted = wants_place_order or any(
+                                w in low_goal_str for w in ("checkout", "order", "buy", "pay", "purchase")
+                            )
+                            dest_allowed = (
+                                (checkout_wanted and any(w in low_opt for w in ("checkout", "finish", "place order", "complete")))
+                                or any(
+                                    k in low_goal_str
+                                    for k in ("remove", "delete", "logout", "sign out")
+                                    if k in low_opt
+                                )
+                                or (needs_cart_remove_now and low_opt.startswith("remove"))
                             )
                             if not dest_allowed:
                                 base += 400
-                            elif a_tag == ae.SAFETY_DESTRUCTIVE and base > 1:
+                            elif a_tag == ae.SAFETY_DESTRUCTIVE and base > 1 and not (needs_cart_remove_now and low_opt.startswith("remove")):
                                 base += ae.COST_FOR_SAFETY_DESTRUCTIVE
                         base += edge_weights.get((node_hash, opt), 0)
                         base += node_action_counts.get((node_hash, opt), 0) * 15
@@ -1114,6 +1321,13 @@ class NavigatorAgent:
                     req_input = None
                     if operation in ae._INPUT_OPERATIONS:
                         req_input = ai_inputs.get(chosen)
+                        if (
+                            (req_input is None or str(req_input).strip() == "")
+                            and on_checkout_page
+                            and operation == ae.OP_FILL
+                            and not _has_password_form(records)
+                        ):
+                            req_input = _default_checkout_input(chosen, target_record)
                         if req_input is None and operation == ae.OP_SELECT:
                             req_input = ae.resolve_goal_stated_option(
                                 (target_record or {}).get("options"), [goal] + list(subgoals)
@@ -1130,11 +1344,14 @@ class NavigatorAgent:
                         source="model",
                     )
 
-                    # Safety check
-                    dest_check = _is_destructive_control(
-                        chosen, target_record,
-                        ai_tags.get(chosen, 0) if isinstance(ai_tags, dict) else mech_tags.get(chosen, 0),
-                    )
+                    # Safety check (exempt benign cart-item 'Remove' when goal explicitly asks to remove from cart)
+                    raw_a_tag = ai_tags.get(chosen, 0) if isinstance(ai_tags, dict) else mech_tags.get(chosen, 0)
+                    if needs_cart_remove_now and chosen.lower().startswith("remove"):
+                        dest_check = False
+                    else:
+                        dest_check = _is_destructive_control(
+                            chosen, target_record, raw_a_tag,
+                        )
                     if safety_mode == "readonly" and operation != ae.OP_NAVIGATE:
                         edge_weights[(node_hash, chosen)] = 999
                         continue
@@ -1304,6 +1521,9 @@ class NavigatorAgent:
                             last_outgoing_filled_count[node_hash] = len(filled_controls)
                             if re.match(r"^(add to cart|add to bag|add to basket)\b", chosen.lower()):
                                 item_added_to_cart = True
+                                cart_adds_done += 1
+                            elif on_cart_page and chosen.lower().startswith("remove"):
+                                cart_removes_done += 1
                             edge_weights[(node_hash, chosen)] = (
                                 edge_weights.get((node_hash, chosen), 1) + 5
                             )
@@ -1374,6 +1594,9 @@ class NavigatorAgent:
                         done, done_reason = self._should_stop_check(
                             goal=goal, url=final_url, title=final_title,
                             page_text=final_text, trajectory=trajectory, subgoals=subgoals,
+                            cart_adds_done=cart_adds_done,
+                            max_cart_count_seen=max_cart_count_seen,
+                            cart_removes_done=cart_removes_done,
                         )
                         if done:
                             stopped_reason = "NAVIGATOR_GOAL_REACHED"

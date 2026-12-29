@@ -139,7 +139,7 @@ _INDEX_HTML = r"""<!DOCTYPE html>
       </div>
       <div>
         <label for="steps">Max Steps</label>
-        <input id="steps" type="number" value="15" min="1" max="50">
+        <input id="steps" type="number" value="20" min="1" max="50">
       </div>
     </div>
     <div class="row">
@@ -777,7 +777,7 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--url", default=None, help="Target URL for CLI run")
     parser.add_argument("--goal", default="", help="Optional plain-English goal (Planner proposes if omitted)")
-    parser.add_argument("--max-steps", type=int, default=15)
+    parser.add_argument("--max-steps", type=int, default=20)
     parser.add_argument("--headless", action="store_true")
     parser.add_argument("--safety", default="interactive",
                         choices=("interactive", "auto", "confirm", "readonly"))
