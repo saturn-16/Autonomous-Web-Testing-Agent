@@ -640,12 +640,12 @@ def make_ui_server(host="127.0.0.1", port=8765, store=None):
             self.wfile.write(raw)
 
         def _check_auth(self):
-            expected_pass = os.environ.get("UI_ACCESS_PASSWORD") or ""
+            expected_pass = (os.environ.get("UI_ACCESS_PASSWORD") or "").strip()
             if not expected_pass:
                 return True
-            expected_user = os.environ.get("UI_ACCESS_USER") or "admin"
-            hdr = self.headers.get("Authorization") or ""
-            if hdr.startswith("Basic "):
+            expected_user = (os.environ.get("UI_ACCESS_USER") or "admin").strip()
+            hdr = (self.headers.get("Authorization") or "").strip()
+            if hdr.lower().startswith("basic "):
                 try:
                     decoded = base64.b64decode(hdr[6:].strip()).decode("utf-8")
                     user, _, pwd = decoded.partition(":")
