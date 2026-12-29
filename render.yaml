@@ -1,0 +1,19 @@
+services:
+  - type: web
+    name: autonomous-web-testing-agent
+    runtime: docker
+    dockerfilePath: ./Dockerfile
+    branch: main
+    plan: free
+    healthCheckPath: /health
+    envVars:
+      - key: FORCE_HEADLESS
+        value: "1"
+      - key: LLM_PROVIDER
+        value: "groq"
+      - key: GROQ_API_KEY
+        sync: false
+      - key: UI_ACCESS_USER
+        value: "admin"
+      - key: UI_ACCESS_PASSWORD
+        sync: false
