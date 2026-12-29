@@ -499,6 +499,7 @@ class _RunStore:
                     on_event=lambda e: self._emit(run_id, e),
                     on_confirm=_confirm_cb,
                     cancel_check=lambda: self.runs[run_id]["cancelled"],
+                    stream_frames=True,
                 )
             )
             with self._lock:
@@ -675,7 +676,11 @@ def make_ui_server(host="127.0.0.1", port=8765, store=None):
                 if _is_headless_environment():
                     html = html.replace(
                         '<label class="check"><input id="headed" type="checkbox" checked> Show live Chromium browser window</label>',
-                        '<label class="check" title="Server runs headless; live frames stream below"><input id="headed" type="checkbox" disabled> Headless Chromium (cloud mode &mdash; live view streams below)</label>',
+                        '<label class="check" title="No GUI window on cloud server; live screenshots stream below"><input id="headed" type="checkbox" checked disabled> Live view streaming (headless Chromium on cloud server)</label>',
+                    )
+                    html = html.replace(
+                        '<br><small>(Tip: run <code>launch_agent.bat</code> from your desktop to also pop out the standalone Chromium window.)</small>',
+                        '',
                     )
                 self._send(html, content_type="text/html; charset=utf-8")
                 return

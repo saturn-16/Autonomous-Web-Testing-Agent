@@ -510,10 +510,11 @@ class NavigatorAgent:
                   headless=False, safety_mode="interactive",
                   credentials=None, on_event=None, on_confirm=None,
                   memory_hints=None, cancel_check=None,
-                  block_external_navigations=True):
+                  block_external_navigations=True, stream_frames=False):
         """Run the perceive -> analyze buttons -> decide -> act -> reflect loop."""
         subgoals = list(subgoals or [goal])
         emit = on_event or (lambda evt: None)
+        visual_headless = bool(headless) and not bool(stream_frames)
         trajectory = []
         edge_weights = {}
         visited_nodes = {}
@@ -610,15 +611,16 @@ class NavigatorAgent:
                         await page.bring_to_front()
                     except Exception:
                         pass
+                if not visual_headless:
                     await _update_showcase_hud(
                         page,
                         "Autonomous QA Agent Active",
                         f"Analyzing page controls for: {goal[:90]}",
-                        headless=headless,
+                        headless=visual_headless,
                     )
                     await _capture_live_frame(
                         page, emit, page.url,
-                        f"Opened {url}", headless=headless,
+                        f"Opened {url}", headless=visual_headless,
                     )
 
                 creds = credentials if isinstance(credentials, dict) else {}
@@ -646,7 +648,7 @@ class NavigatorAgent:
                                 await _capture_live_frame(
                                     page, emit, page.url,
                                     "Authenticated & loaded dashboard",
-                                    headless=headless,
+                                    headless=visual_headless,
                                 )
                     except Exception:
                         pass
@@ -1065,7 +1067,7 @@ class NavigatorAgent:
                         page,
                         f"Step {step}/{max_steps}: Analyzing {len(safe_options)} Controls",
                         f"Choosing best action toward goal: {goal[:80]}",
-                        headless=headless,
+                        headless=visual_headless,
                     )
 
                     llm_options = prune_candidate_options(
@@ -1464,13 +1466,13 @@ class NavigatorAgent:
                     try:
                         if target_frame is page:
                             await _hover_and_highlight_choice(
-                                page, locator, chosen, reasoning, headless=headless, emit=emit
+                                page, locator, chosen, reasoning, headless=visual_headless, emit=emit
                             )
                         try:
                             outcome = await ae.execute_action(page, locator, intent)
                         finally:
                             if target_frame is page:
-                                await _clear_highlight_choice(locator, page=page, headless=headless)
+                                await _clear_highlight_choice(locator, page=page, headless=visual_headless)
                         await ae.safe_wait_for_load(page)
                         if len(blocked_external_navigations) > blocked_before:
                             blocked_url = blocked_external_navigations[-1]
@@ -1499,7 +1501,7 @@ class NavigatorAgent:
                             emit,
                             page.url,
                             f"Executed {operation} on '{chosen}'",
-                            headless=headless,
+                            headless=visual_headless,
                         )
                         node_action_counts[(node_hash, chosen)] = (
                             node_action_counts.get((node_hash, chosen), 0) + 1
@@ -1604,21 +1606,22 @@ class NavigatorAgent:
                                   "message": f"Goal reached: {done_reason}"})
                 if not stopped_reason:
                     stopped_reason = "MAX_DEPTH_EXHAUSTED"
-                if not headless and stopped_reason != "CANCELLED_BY_USER":
+                if not visual_headless and stopped_reason != "CANCELLED_BY_USER":
                     await _update_showcase_hud(
                         page,
                         f"Finished: {stopped_reason}",
                         f"Executed {sum(1 for t in trajectory if t.get('executed'))} action(s)",
-                        headless=headless,
+                        headless=visual_headless,
                     )
                     await _capture_live_frame(
                         page,
                         emit,
                         final_url,
                         f"Finished ({stopped_reason})",
-                        headless=headless,
+                        headless=visual_headless,
                     )
-                    await asyncio.sleep(1.5)
+                    if not headless:
+                        await asyncio.sleep(1.5)
             finally:
                 await browser.close()
 

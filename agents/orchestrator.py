@@ -12,7 +12,8 @@ async def run_autonomous_qa(*, url, goal="", max_steps=15, headless=False,
                             safety_mode="interactive", credentials=None,
                             llm_config=None, memory_dir="recon_memory",
                             max_recon_pages=4, on_event=None,
-                            on_confirm=None, cancel_check=None):
+                            on_confirm=None, cancel_check=None,
+                            stream_frames=False):
     """Run the full 4-agent pipeline against any target URL."""
     emit = on_event or (lambda evt: None)
     target_url = _normalize_url(url)
@@ -56,6 +57,7 @@ async def run_autonomous_qa(*, url, goal="", max_steps=15, headless=False,
         on_confirm=on_confirm,
         memory_hints=memory_hints,
         cancel_check=cancel_check,
+        stream_frames=stream_frames,
     )
 
     # 3. Auditor: independent second-pass verification
