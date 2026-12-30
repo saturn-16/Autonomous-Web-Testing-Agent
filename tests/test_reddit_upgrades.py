@@ -731,5 +731,82 @@ class TestMultiItemCartRemoveAndOrder(unittest.TestCase):
         self.assertGreaterEqual(len(audit["issues_found"]), 3)
 
 
+class TestLLMTransportAndErrorBlocking(unittest.TestCase):
+    def test_http_post_json_sets_user_agent_and_accept_headers(self):
+        captured = {}
+
+        class _Resp:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+            def read(self):
+                return b'{"ok": true}'
+
+        def fake_urlopen(req, timeout=60):
+            captured["headers"] = {k.lower(): v for k, v in req.header_items()}
+            return _Resp()
+
+        with mock.patch("urllib.request.urlopen", side_effect=fake_urlopen):
+            out = ae._http_post_json("https://api.groq.com/openai/v1/chat/completions", {"Content-Type": "application/json"}, {"x": 1})
+        self.assertEqual(out, {"ok": True})
+        self.assertIn("user-agent", captured["headers"])
+        self.assertIn("AutonomousWebTestingAgent", captured["headers"]["user-agent"])
+        self.assertEqual(captured["headers"]["accept"], "application/json")
+
+    def test_ask_ai_navigator_strips_null_action_inputs(self):
+        reply = json.dumps({
+            "best_choice": "Finish",
+            "ranked_backup": [],
+            "action_inputs": {"Finish": None},
+            "reasoning": "Complete checkout.",
+            "safety_tags": {"Finish": 0},
+        })
+        with mock.patch.object(ae, "_invoke_llm_chat", return_value=reply):
+            dec = ae.ask_ai_navigator(["Finish"], "Finish order", [])
+        self.assertIsNotNone(dec)
+        self.assertEqual(dec["best_choice"], "Finish")
+        self.assertEqual(dec["action_inputs"], {})
+
+    def test_navigator_blocks_immediately_on_llm_http_403_instead_of_faking_run(self):
+        nav = NavigatorAgent()
+        auditor = AuditorAgent()
+        events = []
+        with _MatrixSite() as site:
+            with mock.patch.object(
+                ae,
+                "_invoke_llm_chat",
+                side_effect=RuntimeError("HTTP 403 from LLM endpoint: error code: 1010"),
+            ):
+                res = asyncio.run(
+                    nav.run(
+                        url=site.base_url + "/swag_multi",
+                        goal="Add 2 products to cart",
+                        max_steps=6,
+                        headless=True,
+                        safety_mode="auto",
+                        on_event=events.append,
+                    )
+                )
+        self.assertEqual(res["stopped_reason"], "BLOCKED_BY_LLM_ERROR")
+        self.assertEqual([t for t in res["trajectory"] if t.get("executed")], [])
+        self.assertEqual(res["llm_stats"]["succeeded"], 0)
+        self.assertEqual(res["llm_stats"]["failed"], 1)
+        self.assertIn("403", res["llm_stats"]["last_error"])
+        self.assertTrue(any(e.get("type") == "barrier" and "403" in e.get("reason", "") for e in events))
+        audit = auditor.audit(
+            goal="Add 2 products to cart",
+            trajectory=res["trajectory"],
+            final_url=res["final_url"],
+            final_title=res["final_title"],
+            final_text=res["final_text"],
+            final_elements=res["final_elements"],
+            stopped_reason=res["stopped_reason"],
+        )
+        self.assertEqual(audit["verdict"], "BLOCKED")
+
+
 if __name__ == "__main__":
     unittest.main()

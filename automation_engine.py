@@ -5365,7 +5365,14 @@ def _http_post_json(url, headers, payload, timeout=60):
     import urllib.error
     import urllib.request
     data = json.dumps(payload).encode("utf-8")
-    req = urllib.request.Request(url, data=data, headers=headers, method="POST")
+    req_headers = dict(headers or {})
+    # Cloudflare/WAF endpoints (e.g. api.groq.com) reject default Python-urllib
+    # User-Agent with HTTP 403 (error code 1010) unless a client User-Agent is sent.
+    if not any(k.lower() == "user-agent" for k in req_headers):
+        req_headers["User-Agent"] = "AutonomousWebTestingAgent/1.0"
+    if not any(k.lower() == "accept" for k in req_headers):
+        req_headers["Accept"] = "application/json"
+    req = urllib.request.Request(url, data=data, headers=req_headers, method="POST")
     try:
         if _is_local_url(url):
             opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
@@ -5384,6 +5391,7 @@ def _http_post_json(url, headers, payload, timeout=60):
 
 
 _OLLAMA_CLIENTS = {}
+LAST_LLM_ERROR = ""
 
 
 def _get_ollama_client(base_url=None):
@@ -5405,6 +5413,8 @@ def _invoke_llm_chat(prompt, llm_config=None):
     Preserves `ollama.chat` unconditionally whenever tests mock `ae.ollama.chat`
     or when Ollama is the selected provider.
     """
+    global LAST_LLM_ERROR
+    LAST_LLM_ERROR = ""
     cfg = llm_config if isinstance(llm_config, dict) else {}
     explicit = (cfg.get("provider") or os.environ.get("LLM_PROVIDER") or "").strip().lower()
     if _is_mock_callable(ollama.chat) and (not explicit or explicit == "ollama"):
@@ -5816,6 +5826,8 @@ def ask_ai_navigator(available_elements, goal, recent_actions,
         "}"
     )
 
+    global LAST_LLM_ERROR
+    LAST_LLM_ERROR = ""
     prompt = base_prompt
     for attempt in range(2):
         try:
@@ -5843,9 +5855,14 @@ def ask_ai_navigator(available_elements, goal, recent_actions,
                               "and recovered the decision from it.")
                         return parsed
                     raise ValueError("response JSON could not be parsed or repaired")
+                if isinstance(parsed, dict) and isinstance(parsed.get("action_inputs"), dict):
+                    parsed["action_inputs"] = {
+                        k: v for k, v in parsed["action_inputs"].items() if v is not None
+                    }
                 parsed = _resolve_navigator_refs(parsed, ref_map)
                 error = _validate_navigator_response(parsed, available_elements)
                 if error is None:
+                    LAST_LLM_ERROR = ""
                     return parsed
                 # Parsed fine but violates the contract (e.g. a missing
                 # safety_tags map). Recovery cannot reconstruct safety
@@ -5857,10 +5874,12 @@ def ask_ai_navigator(available_elements, goal, recent_actions,
                         _validate_navigator_response(salvaged, available_elements) is None:
                     print(f"[Navigator] Response was incomplete ({error}); "
                           "recovered the decision without its optional fields.")
+                    LAST_LLM_ERROR = ""
                     return salvaged
                 error = f"{error}; malformed JSON recovery also failed"
         except Exception as e:
             error = f"exception while calling the model: {e}"
+            LAST_LLM_ERROR = str(e)
 
         print(f"[Navigator] Invalid response on attempt {attempt + 1}: {error}. Retrying with correction.")
         prompt = (

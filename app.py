@@ -20,6 +20,12 @@ import threading
 import uuid
 import webbrowser
 
+try:
+    from dotenv import load_dotenv
+    load_dotenv()
+except Exception:
+    pass
+
 
 def _is_headless_environment() -> bool:
     """Return True when running in a headless container/server without a GUI display."""

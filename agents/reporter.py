@@ -564,6 +564,7 @@ class ReporterAgent:
             "final_text": nav_result.get("final_text", ""),
             "final_elements": nav_result.get("final_elements") or [],
             "stopped_reason": nav_result.get("stopped_reason", ""),
+            "llm_stats": nav_result.get("llm_stats") or {},
             "snapshot_summary": snap_summary,
             "memory_saved_to": memory_path,
         }

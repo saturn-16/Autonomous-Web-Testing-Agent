@@ -133,6 +133,7 @@ class AuditorAgent:
             "BLOCKED_EXTERNAL_REDIRECT",
             "BLOCKED_BY_PROTECTED_OVERLAY",
             "BLOCKED_BY_UNSUPPORTED_BOUNDARY",
+            "BLOCKED_BY_LLM_ERROR",
         ):
             return {
                 "verdict": "BLOCKED",

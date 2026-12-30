@@ -542,6 +542,9 @@ class NavigatorAgent:
         cart_adds_done = 0
         cart_removes_done = 0
         max_cart_count_seen = 0
+        llm_success_count = 0
+        llm_failure_count = 0
+        last_llm_error = ""
         reflections = []
         recent_actions = []
         prev_obs = None
@@ -1108,6 +1111,36 @@ class NavigatorAgent:
                         ref_map=ref_map,
                     )
 
+                    if decision is not None:
+                        llm_success_count += 1
+                    else:
+                        llm_failure_count += 1
+                        err_detail = str(getattr(ae, "LAST_LLM_ERROR", "") or "").strip()
+                        if err_detail:
+                            last_llm_error = err_detail
+                            emit({
+                                "type": "status",
+                                "agent": "navigator",
+                                "step": step,
+                                "message": f"LLM unavailable ({err_detail[:180]}) — fallback check active.",
+                            })
+                        if err_detail and re.search(
+                            r"(HTTP\s+(401|403|404|429)|API key env var is not set|invalid_api_key|unauthorized|forbidden)",
+                            err_detail,
+                            re.IGNORECASE,
+                        ):
+                            stopped_reason = "BLOCKED_BY_LLM_ERROR"
+                            emit({
+                                "type": "barrier",
+                                "agent": "navigator",
+                                "step": step,
+                                "reason": (
+                                    f"LLM request failed ({err_detail[:220]}); stopping instead of running without a working LLM."
+                                ),
+                                "url": current_url,
+                            })
+                            break
+
                     # Apply AI ranking + safety penalties + goal-relevance tie-breakers + history costs
                     ai_tags = (decision or {}).get("safety_tags") or {}
                     ai_inputs = (decision or {}).get("action_inputs") or {}
@@ -1625,6 +1658,7 @@ class NavigatorAgent:
             finally:
                 await browser.close()
 
+        resolved_provider, resolved_model, _ = ae._resolve_llm_settings(self.llm_config)
         return {
             "stopped_reason": stopped_reason,
             "trajectory": trajectory,
@@ -1633,4 +1667,11 @@ class NavigatorAgent:
             "final_title": final_title,
             "final_text": final_text,
             "final_elements": final_elements,
+            "llm_stats": {
+                "provider": resolved_provider,
+                "model": resolved_model,
+                "succeeded": llm_success_count,
+                "failed": llm_failure_count,
+                "last_error": last_llm_error,
+            },
         }
