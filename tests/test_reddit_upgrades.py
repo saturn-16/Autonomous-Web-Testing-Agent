@@ -220,7 +220,13 @@ class _MatrixSite:
                 self.end_headers()
                 self.wfile.write(raw)
 
-        self._srv = ThreadingHTTPServer(("127.0.0.1", 0), _H)
+        _unsafe_ports = {4045, 5060, 5061, 6000, 6566, 6665, 6666, 6667, 6668, 6669, 6697, 10080}
+        while True:
+            srv = ThreadingHTTPServer(("127.0.0.1", 0), _H)
+            if srv.server_address[1] not in _unsafe_ports:
+                self._srv = srv
+                break
+            srv.server_close()
         self.base_url = f"http://127.0.0.1:{self._srv.server_address[1]}"
 
     def __enter__(self):
@@ -808,11 +814,12 @@ class TestLLMTransportAndErrorBlocking(unittest.TestCase):
         self.assertEqual(audit["verdict"], "BLOCKED")
 
     def test_groq_default_model_falls_back_on_model_not_found(self):
+        ae._clear_llm_cooldowns()
         seen_models = []
 
-        def fake_post(url, headers, payload, timeout=45):
+        def fake_post(url, headers, payload, timeout=60):
             seen_models.append(payload["model"])
-            if len(seen_models) == 1:
+            if len(seen_models) <= 2:
                 raise RuntimeError(
                     'HTTP 404 from LLM endpoint: {"error":{"message":"model_not_found","code":"model_not_found"}}'
                 )
@@ -821,10 +828,54 @@ class TestLLMTransportAndErrorBlocking(unittest.TestCase):
         with mock.patch.dict(os.environ, {"GROQ_API_KEY": "gsk_test_dummy", "LLM_MODEL": ""}, clear=False):
             with mock.patch.object(ae, "_http_post_json", side_effect=fake_post):
                 out = ae._invoke_llm_chat("pick action", llm_config={"provider": "groq"})
-        self.assertEqual(seen_models, ["openai/gpt-oss-120b", "llama-3.1-8b-instant"])
+        self.assertEqual(seen_models, ["openai/gpt-oss-120b", "openai/gpt-oss-20b", "llama-3.1-8b-instant"])
         self.assertEqual(out, '{"best_choice":"Finish"}')
 
+    def test_groq_429_rotates_to_secondary_model_and_skips_cooled_model(self):
+        ae._clear_llm_cooldowns()
+        seen_models = []
+
+        def fake_post(url, headers, payload, timeout=60):
+            seen_models.append(payload["model"])
+            if payload["model"] == "openai/gpt-oss-120b":
+                raise RuntimeError(
+                    'HTTP 429 from LLM endpoint: {"error":{"message":"Rate limit reached for model ... Please try again in 12.5s","code":"rate_limit_exceeded"}}'
+                )
+            return {"choices": [{"message": {"content": '{"best_choice":"Continue"}'}}]}
+
+        with mock.patch.dict(os.environ, {"GROQ_API_KEY": "gsk_test_dummy", "LLM_MODEL": ""}, clear=False):
+            with mock.patch.object(ae, "_http_post_json", side_effect=fake_post):
+                out1 = ae._invoke_llm_chat("pick action", llm_config={"provider": "groq"})
+                out2 = ae._invoke_llm_chat("pick action 2", llm_config={"provider": "groq"})
+        self.assertEqual(seen_models, ["openai/gpt-oss-120b", "openai/gpt-oss-20b", "openai/gpt-oss-20b"])
+        self.assertEqual(out1, '{"best_choice":"Continue"}')
+        self.assertEqual(out2, '{"best_choice":"Continue"}')
+        ae._clear_llm_cooldowns()
+
+    def test_groq_429_retries_after_short_wait_when_all_models_limited(self):
+        ae._clear_llm_cooldowns()
+        seen_models = []
+
+        def fake_post(url, headers, payload, timeout=60):
+            seen_models.append(payload["model"])
+            if len(seen_models) <= 3:
+                raise RuntimeError(
+                    'HTTP 429 from LLM endpoint: {"error":{"message":"Rate limit reached ... Please try again in 0.01s"}}'
+                )
+            return {"choices": [{"message": {"content": '{"best_choice":"Finish"}'}}]}
+
+        with mock.patch.dict(os.environ, {"GROQ_API_KEY": "gsk_test_dummy", "LLM_MODEL": ""}, clear=False):
+            with mock.patch.object(ae, "_http_post_json", side_effect=fake_post):
+                out = ae._invoke_llm_chat("pick action", llm_config={"provider": "groq"})
+        self.assertEqual(
+            seen_models,
+            ["openai/gpt-oss-120b", "openai/gpt-oss-20b", "llama-3.1-8b-instant", "openai/gpt-oss-120b"],
+        )
+        self.assertEqual(out, '{"best_choice":"Finish"}')
+        ae._clear_llm_cooldowns()
+
     def test_groq_explicit_model_does_not_silently_fallback_on_404(self):
+        ae._clear_llm_cooldowns()
         seen_models = []
 
         def fake_post(url, headers, payload, timeout=45):

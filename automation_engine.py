@@ -5384,14 +5384,53 @@ def _http_post_json(url, headers, payload, timeout=60):
     except urllib.error.HTTPError as exc:
         body = ""
         try:
-            body = exc.read().decode("utf-8", "replace")[:300]
+            body = exc.read().decode("utf-8", "replace")[:800]
         except Exception:
             pass
-        raise RuntimeError(f"HTTP {exc.code} from LLM endpoint: {body}") from None
+        retry_hdr = ""
+        try:
+            if exc.code == 429 and getattr(exc, "headers", None):
+                ra = exc.headers.get("Retry-After")
+                if ra and "retry-after" not in body.lower():
+                    retry_hdr = f" (Retry-After: {ra}s)"
+        except Exception:
+            pass
+        raise RuntimeError(f"HTTP {exc.code} from LLM endpoint: {body}{retry_hdr}") from None
 
 
 _OLLAMA_CLIENTS = {}
+_LLM_MODEL_COOLDOWN_UNTIL = {}
 LAST_LLM_ERROR = ""
+
+
+def _clear_llm_cooldowns():
+    """Clear per-(provider, model) rate-limit cooldown timestamps."""
+    _LLM_MODEL_COOLDOWN_UNTIL.clear()
+
+
+def _parse_retry_after_seconds(err_text):
+    """Extract wait duration in seconds from HTTP 429 body or Retry-After hint."""
+    txt = (err_text or "").lower()
+    m = re.search(r"try again in\s+(\d+(?:\.\d+)?)\s*(ms|s|m|h)", txt)
+    if m:
+        val = float(m.group(1))
+        unit = m.group(2)
+        if unit == "ms":
+            return val / 1000.0
+        if unit == "m":
+            return val * 60.0
+        if unit == "h":
+            return val * 3600.0
+        return val
+    m2 = re.search(r"retry-after:\s*(\d+(?:\.\d+)?)", txt)
+    if m2:
+        return float(m2.group(1))
+    return None
+
+
+def _is_daily_limit_error(err_text):
+    txt = (err_text or "").lower()
+    return any(tok in txt for tok in ("tokens per day", "requests per day", "per day (tpd)", "per day (rpd)"))
 
 
 def _get_ollama_client(base_url=None):
@@ -5413,6 +5452,7 @@ def _invoke_llm_chat(prompt, llm_config=None):
     Preserves `ollama.chat` unconditionally whenever tests mock `ae.ollama.chat`
     or when Ollama is the selected provider.
     """
+    import time
     global LAST_LLM_ERROR
     LAST_LLM_ERROR = ""
     cfg = llm_config if isinstance(llm_config, dict) else {}
@@ -5442,27 +5482,77 @@ def _invoke_llm_chat(prompt, llm_config=None):
         explicit_model = (cfg.get("model") or os.environ.get("LLM_MODEL") or "").strip()
         candidate_models = [model]
         if provider == "groq" and not explicit_model and model == "openai/gpt-oss-120b":
-            candidate_models.append("llama-3.1-8b-instant")
-        data = None
-        last_exc = None
-        for idx, candidate_model in enumerate(candidate_models):
-            try:
-                data = _http_post_json(
-                    endpoint,
-                    headers,
-                    {"model": candidate_model, "messages": [{"role": "user", "content": prompt}], "temperature": 0.1},
-                )
-                break
-            except RuntimeError as exc:
-                last_exc = exc
-                err_txt = str(exc).lower()
-                is_model_missing = any(tok in err_txt for tok in ("model_not_found", "model_decommissioned", "http 404"))
-                if idx + 1 < len(candidate_models) and is_model_missing:
-                    continue
-                raise
-        if data is None and last_exc is not None:
-            raise last_exc
-        return (data["choices"][0]["message"]["content"] or "").strip()
+            candidate_models.extend(["openai/gpt-oss-20b", "llama-3.1-8b-instant"])
+
+        def _post_candidate(cand_model):
+            req_payload = {
+                "model": cand_model,
+                "messages": [{"role": "user", "content": prompt}],
+                "temperature": 0.1,
+            }
+            if provider == "groq" and "gpt-oss" in cand_model.lower():
+                req_payload["reasoning_effort"] = "low"
+            return _http_post_json(endpoint, headers, req_payload)
+
+        for retry_round in range(2):
+            now = time.monotonic()
+            active_candidates = [
+                m for m in candidate_models if _LLM_MODEL_COOLDOWN_UNTIL.get((provider, m), 0.0) <= now
+            ]
+            if not active_candidates:
+                active_candidates = [
+                    min(candidate_models, key=lambda m: _LLM_MODEL_COOLDOWN_UNTIL.get((provider, m), 0.0))
+                ]
+            data = None
+            last_exc = None
+            shortest_wait = None
+            soonest_model = None
+            for idx, candidate_model in enumerate(active_candidates):
+                try:
+                    data = _post_candidate(candidate_model)
+                    break
+                except RuntimeError as exc:
+                    last_exc = exc
+                    err_txt = str(exc).lower()
+                    is_model_missing = any(
+                        tok in err_txt
+                        for tok in ("model_not_found", "model_decommissioned", "does not exist", "http 404")
+                    )
+                    is_rate_limited = any(
+                        tok in err_txt
+                        for tok in ("http 429", "rate_limit", "rate limit reached", "too many requests", "tokens per minute", "requests per minute")
+                    )
+                    if is_model_missing:
+                        if idx + 1 < len(active_candidates):
+                            continue
+                        break
+                    if is_rate_limited:
+                        delay = _parse_retry_after_seconds(err_txt)
+                        daily = _is_daily_limit_error(err_txt)
+                        if not daily:
+                            cooldown_s = delay if (delay is not None and delay > 0) else 15.0
+                            _LLM_MODEL_COOLDOWN_UNTIL[(provider, candidate_model)] = time.monotonic() + min(cooldown_s, 60.0)
+                            if delay is not None and (shortest_wait is None or delay < shortest_wait):
+                                shortest_wait = delay
+                                soonest_model = candidate_model
+                        if idx + 1 < len(active_candidates):
+                            continue
+                        break
+                    raise
+            if data is not None:
+                return (data["choices"][0]["message"]["content"] or "").strip()
+            if (
+                retry_round == 0
+                and shortest_wait is not None
+                and 0.0 <= shortest_wait <= 20.0
+            ):
+                time.sleep(min(shortest_wait + 0.15, 20.15))
+                if soonest_model:
+                    _LLM_MODEL_COOLDOWN_UNTIL.pop((provider, soonest_model), None)
+                continue
+            if last_exc is not None:
+                raise last_exc
+        raise RuntimeError(f"LLM request failed for {provider}")
 
     if provider == "anthropic":
         api_key = os.environ.get("ANTHROPIC_API_KEY") or ""
