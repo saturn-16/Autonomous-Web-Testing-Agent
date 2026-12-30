@@ -5353,7 +5353,7 @@ def _resolve_llm_settings(llm_config=None):
         "anthropic": "claude-haiku-4-5-20251001",
         "openai": "gpt-4o-mini",
         "openai_compatible": "gpt-4o-mini",
-        "groq": "llama-3.3-70b-versatile",
+        "groq": "openai/gpt-oss-120b",
         "gemini": "gemini-2.5-flash",
     }
     if not model:
@@ -5439,11 +5439,29 @@ def _invoke_llm_chat(prompt, llm_config=None):
         headers = {"Content-Type": "application/json"}
         if api_key:
             headers["Authorization"] = f"Bearer {api_key}"
-        data = _http_post_json(
-            endpoint,
-            headers,
-            {"model": model, "messages": [{"role": "user", "content": prompt}], "temperature": 0.1},
-        )
+        explicit_model = (cfg.get("model") or os.environ.get("LLM_MODEL") or "").strip()
+        candidate_models = [model]
+        if provider == "groq" and not explicit_model and model == "openai/gpt-oss-120b":
+            candidate_models.append("llama-3.1-8b-instant")
+        data = None
+        last_exc = None
+        for idx, candidate_model in enumerate(candidate_models):
+            try:
+                data = _http_post_json(
+                    endpoint,
+                    headers,
+                    {"model": candidate_model, "messages": [{"role": "user", "content": prompt}], "temperature": 0.1},
+                )
+                break
+            except RuntimeError as exc:
+                last_exc = exc
+                err_txt = str(exc).lower()
+                is_model_missing = any(tok in err_txt for tok in ("model_not_found", "model_decommissioned", "http 404"))
+                if idx + 1 < len(candidate_models) and is_model_missing:
+                    continue
+                raise
+        if data is None and last_exc is not None:
+            raise last_exc
         return (data["choices"][0]["message"]["content"] or "").strip()
 
     if provider == "anthropic":

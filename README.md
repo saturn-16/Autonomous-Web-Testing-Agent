@@ -172,7 +172,7 @@ When `provider` is set to `auto` (default), `automation_engine._resolve_llm_sett
 | 2 | `openai` | `gpt-4o-mini` | `OPENAI_API_KEY` |
 | 3 | `anthropic` | `claude-haiku-4-5-20251001` | `ANTHROPIC_API_KEY` |
 | 4 | `gemini` | `gemini-2.5-flash` | `GEMINI_API_KEY` / `GOOGLE_API_KEY` |
-| 5 | `groq` | `llama-3.3-70b-versatile` | `GROQ_API_KEY` |
+| 5 | `groq` | `openai/gpt-oss-120b` (fallback: `llama-3.1-8b-instant`) | `GROQ_API_KEY` |
 
 Override anytime via CLI flags (`--provider`, `--model`) or `LLM_PROVIDER` / `LLM_MODEL` / `LLM_BASE_URL` environment variables.
 

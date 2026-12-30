@@ -807,6 +807,41 @@ class TestLLMTransportAndErrorBlocking(unittest.TestCase):
         )
         self.assertEqual(audit["verdict"], "BLOCKED")
 
+    def test_groq_default_model_falls_back_on_model_not_found(self):
+        seen_models = []
+
+        def fake_post(url, headers, payload, timeout=45):
+            seen_models.append(payload["model"])
+            if len(seen_models) == 1:
+                raise RuntimeError(
+                    'HTTP 404 from LLM endpoint: {"error":{"message":"model_not_found","code":"model_not_found"}}'
+                )
+            return {"choices": [{"message": {"content": '{"best_choice":"Finish"}'}}]}
+
+        with mock.patch.dict(os.environ, {"GROQ_API_KEY": "gsk_test_dummy", "LLM_MODEL": ""}, clear=False):
+            with mock.patch.object(ae, "_http_post_json", side_effect=fake_post):
+                out = ae._invoke_llm_chat("pick action", llm_config={"provider": "groq"})
+        self.assertEqual(seen_models, ["openai/gpt-oss-120b", "llama-3.1-8b-instant"])
+        self.assertEqual(out, '{"best_choice":"Finish"}')
+
+    def test_groq_explicit_model_does_not_silently_fallback_on_404(self):
+        seen_models = []
+
+        def fake_post(url, headers, payload, timeout=45):
+            seen_models.append(payload["model"])
+            raise RuntimeError(
+                'HTTP 404 from LLM endpoint: {"error":{"message":"model_not_found","code":"model_not_found"}}'
+            )
+
+        with mock.patch.dict(os.environ, {"GROQ_API_KEY": "gsk_test_dummy"}, clear=False):
+            with mock.patch.object(ae, "_http_post_json", side_effect=fake_post):
+                with self.assertRaises(RuntimeError):
+                    ae._invoke_llm_chat(
+                        "pick action",
+                        llm_config={"provider": "groq", "model": "retired-explicit-model"},
+                    )
+        self.assertEqual(seen_models, ["retired-explicit-model"])
+
 
 if __name__ == "__main__":
     unittest.main()
